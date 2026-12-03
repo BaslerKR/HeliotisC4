@@ -639,6 +639,15 @@ DeviceConnectionTarget HeliotisC4SourceController::ToolCall::target(const heliot
             {{"deviceName", device.deviceName}, {"interfaceName", device.interfaceName}}};
 }
 
+DeviceConnectionTargets HeliotisC4SourceController::catalogTargets(
+    const std::vector<heliotis::DeviceDescriptor>& devices)
+{
+    DeviceConnectionTargets copied;
+    copied.targets.reserve(devices.size());
+    for (const auto& device : devices) copied.targets.push_back(ToolCall::target(device));
+    return copied;
+}
+
 void HeliotisC4SourceController::setControlBackend(HeliotisC4ControlBackend* backend)
 {
     Q_ASSERT(QThread::currentThread() == thread());

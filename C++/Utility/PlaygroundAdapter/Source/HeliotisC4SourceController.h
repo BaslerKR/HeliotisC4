@@ -85,6 +85,9 @@ class HeliotisC4SourceController final
 public:
     void setFrameContextSource(std::shared_ptr<GraphicsFrameContextSource> source) override;
     using TargetsCompletion = IDeviceConnectionControl::TargetsCompletion;
+    /** @brief Copies one discovered device list as the typed target catalog. */
+    [[nodiscard]] static DeviceConnectionTargets catalogTargets(
+        const std::vector<heliotis::DeviceDescriptor>& devices);
     /**
      * @brief Creates the controller with the runtime owner's optional rejection sinks.
      * @note The sinks are borrowed for the controller lifetime and must outlive it;

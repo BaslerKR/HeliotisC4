@@ -1,4 +1,5 @@
 #include "HeliotisC4PluginSession.h"
+#include "HeliotisC4SourceController.h"
 #include "HeliotisC4System.h"
 #include "Internal/C4UtilitySdkRuntime.h"
 #include "DeviceRuntime/Contract/DeviceImageDiagnostics.h"
@@ -352,6 +353,21 @@ public:
             if (errorMessage) *errorMessage = QString::fromLocal8Bit(error.what());
             return false;
         }
+    }
+
+    DeviceConnectionResult requestDeviceTargets(
+        DeviceTargetCatalogMode, IDeviceConnectionControl::TargetsCompletion completion) override
+    {
+        if (!completion) return {DeviceConnectionError::InvalidArgument, "Completion is required."};
+        std::vector<heliotis::DeviceDescriptor> devices;
+        {
+            std::lock_guard<std::mutex> lock(_discoveryMutex);
+            devices = _discoveredDevices;
+        }
+        try {
+            completion(HeliotisC4SourceController::catalogTargets(devices));
+        } catch (...) {}
+        return {};
     }
 
     std::unique_ptr<IDevicePluginSession> createSession(

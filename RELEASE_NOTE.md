@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Implement `IDeviceRuntime::requestDeviceTargets` from the retained device discovery, so reading the device catalog no longer creates a C4 device handle. Requires Core with the session-free catalog read in `IDeviceRuntime/8.0`.
+
 - Discover and load the C4Utility runtime on Linux x64 (`c4hdl/linux64-x64`, `libC4HdlC.so` and the `gcc48` GenICam libraries), including plugin runtime staging and `PLAYGROUND_PLUGIN_MODULE_LINUX`, while keeping the Windows package layout unchanged.
 
 - Convert C4Utility filesystem paths to QString through UTF-16 so a non-ASCII Windows runtime root keeps a usable Diaphus producer path.
