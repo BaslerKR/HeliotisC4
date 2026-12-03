@@ -15,8 +15,16 @@ target_include_directories(heliotis_c4_core
         "${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
-set(HELIOTISC4_C4UTILITY_ROOT "C:/Program Files/C4Utility" CACHE PATH
+if(WIN32)
+    set(_heliotisc4_default_sdk_root "C:/Program Files/C4Utility")
+elseif(UNIX AND NOT APPLE)
+    set(_heliotisc4_default_sdk_root "/opt/Heliotis/C4Utility")
+else()
+    set(_heliotisc4_default_sdk_root "")
+endif()
+set(HELIOTISC4_C4UTILITY_ROOT "${_heliotisc4_default_sdk_root}" CACHE PATH
     "C4Utility installation root used by the SDK-enabled implementation")
+unset(_heliotisc4_default_sdk_root)
 option(HELIOTISC4_ENABLE_SDK "Resolve C4HdlC for implementation work" OFF)
 option(HELIOTISC4_BUILD_PLAYGROUND_ADAPTER
     "Build the optional HeliotisC4 Playground adapter target." OFF)
@@ -27,6 +35,9 @@ option(HELIOTISC4_BUILD_TESTS "Build the standalone HeliotisC4 module tests" OFF
 if(HELIOTISC4_BUILD_PLAYGROUND_PLUGIN)
     set(HELIOTISC4_BUILD_PLAYGROUND_ADAPTER ON)
     set(HELIOTISC4_ENABLE_SDK ON)
+    # The MODULE plugin links this static core; PIC must be set after the
+    # target is created because CMAKE_POSITION_INDEPENDENT_CODE below is too late.
+    set_target_properties(heliotis_c4_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endif()
 if(PROJECT_NAME STREQUAL "HeliotisC4" AND PROJECT_IS_TOP_LEVEL AND
    (HELIOTISC4_BUILD_PLAYGROUND_ADAPTER OR HELIOTISC4_BUILD_PLAYGROUND_PLUGIN))
@@ -37,15 +48,28 @@ endif()
 # The module does not distribute the proprietary SDK. Enable SDK discovery only
 # when the consumer provides a compatible C4Utility installation.
 if(HELIOTISC4_ENABLE_SDK)
-    if(NOT WIN32)
-        message(FATAL_ERROR "[HeliotisC4] C4Utility SDK discovery is currently supported only on Windows.")
+    if(WIN32)
+        set(_heliotisc4_c4hdlc_package "${HELIOTISC4_C4UTILITY_ROOT}/c4hdl/win64-x64/c")
+    elseif(UNIX AND NOT APPLE)
+        set(_heliotisc4_c4hdlc_package "${HELIOTISC4_C4UTILITY_ROOT}/c4hdl/linux64-x64/c")
+    else()
+        message(FATAL_ERROR
+            "[HeliotisC4] C4Utility SDK discovery is currently supported only on Windows and Linux.")
     endif()
 
     find_package(C4HdlC CONFIG REQUIRED
-        PATHS "${HELIOTISC4_C4UTILITY_ROOT}/c4hdl/win64-x64/c"
+        PATHS "${_heliotisc4_c4hdlc_package}"
         NO_DEFAULT_PATH
     )
+    unset(_heliotisc4_c4hdlc_package)
     set_property(TARGET C4Hdl::C4HdlC PROPERTY IMPORTED_GLOBAL TRUE)
+    if(UNIX AND NOT APPLE)
+        # libC4HdlC has no RPATH; the linker still has to resolve its GenICam NEEDED entries.
+        set(_heliotisc4_genicam_bin "${HELIOTISC4_C4UTILITY_ROOT}/c4hdl/linux64-x64/genicam/bin")
+        target_link_options(C4Hdl::C4HdlC INTERFACE
+            "LINKER:-rpath-link,${_heliotisc4_genicam_bin}")
+        unset(_heliotisc4_genicam_bin)
+    endif()
     target_sources(heliotis_c4_core PRIVATE
         HeliotisC4System.cpp
         HeliotisC4System.h
@@ -149,14 +173,15 @@ if(HELIOTISC4_BUILD_PLAYGROUND_PLUGIN)
     endif()
     include("${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Package/RuntimeStaging.cmake")
     heliotis_c4_prepare_playground_plugin_runtime(HeliotisC4Plugin)
+    if(APPLE)
+        set_target_properties(HeliotisC4Plugin PROPERTIES BUILD_WITH_INSTALL_RPATH ON
+            INSTALL_RPATH "@loader_path/runtime;@executable_path/../Frameworks")
+    elseif(UNIX)
+        # libC4HdlC and GenICam stay under the vendor-relative runtime layout.
+        set_target_properties(HeliotisC4Plugin PROPERTIES BUILD_WITH_INSTALL_RPATH ON
+            INSTALL_RPATH "$ORIGIN/runtime/c4hdl/linux64-x64/c/lib;$ORIGIN/runtime/c4hdl/linux64-x64/genicam/bin")
+    endif()
     if(PROJECT_NAME STREQUAL "HeliotisC4" AND PROJECT_IS_TOP_LEVEL)
-        if(APPLE)
-            set_target_properties(HeliotisC4Plugin PROPERTIES BUILD_WITH_INSTALL_RPATH ON
-                INSTALL_RPATH "@loader_path/runtime;@executable_path/../Frameworks")
-        elseif(UNIX)
-            set_target_properties(HeliotisC4Plugin PROPERTIES BUILD_WITH_INSTALL_RPATH ON
-                INSTALL_RPATH "$ORIGIN/runtime")
-        endif()
         playground_sdk_package_plugin(HeliotisC4Plugin
             PACKAGE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Package/Package.cmake"
             ICON "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Package/icon.png")
@@ -179,13 +204,21 @@ if(HELIOTISC4_BUILD_TESTS)
             Tests/C4UtilityRuntimeOpenTest.cpp
         )
         target_link_libraries(heliotis_c4_runtime_open_test PRIVATE HeliotisC4::Core)
+        if(WIN32)
+            set(_heliotisc4_runtime_open_env
+                "PATH=${HELIOTISC4_C4UTILITY_ROOT}/c4hdl/win64-x64/c/bin;${HELIOTISC4_C4UTILITY_ROOT}/c4hdl/win64-x64/genicam/bin;$ENV{PATH}")
+        else()
+            set(_heliotisc4_runtime_open_env
+                "LD_LIBRARY_PATH=${HELIOTISC4_C4UTILITY_ROOT}/c4hdl/linux64-x64/c/lib:${HELIOTISC4_C4UTILITY_ROOT}/c4hdl/linux64-x64/genicam/bin:$ENV{LD_LIBRARY_PATH}")
+        endif()
         add_test(
             NAME heliotis_c4_runtime_open
             COMMAND ${CMAKE_COMMAND} -E env
-                "PATH=${HELIOTISC4_C4UTILITY_ROOT}/c4hdl/win64-x64/c/bin;${HELIOTISC4_C4UTILITY_ROOT}/c4hdl/win64-x64/genicam/bin;$ENV{PATH}"
+                "${_heliotisc4_runtime_open_env}"
                 $<TARGET_FILE:heliotis_c4_runtime_open_test>
                 "${HELIOTISC4_C4UTILITY_ROOT}"
         )
+        unset(_heliotisc4_runtime_open_env)
     endif()
 
     add_executable(heliotis_c4_frame_contract_test

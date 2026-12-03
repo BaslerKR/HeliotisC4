@@ -1,5 +1,6 @@
 #include "HeliotisC4PluginSession.h"
 #include "HeliotisC4System.h"
+#include "Internal/C4UtilitySdkRuntime.h"
 #include "DeviceRuntime/Contract/DeviceImageDiagnostics.h"
 
 #include <QDebug>
@@ -14,6 +15,7 @@
 
 #include <atomic>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -30,6 +32,12 @@ struct HeliotisRuntimeSelection {
     QString source;
 };
 
+std::filesystem::path heliotisRuntimePath(const QString& root)
+{
+    return std::filesystem::u8path(
+        QDir::toNativeSeparators(QDir::cleanPath(root)).toStdString());
+}
+
 /**
  * Checks the runtime files required by the module without opening C4Hdl.
  *
@@ -39,23 +47,8 @@ struct HeliotisRuntimeSelection {
 bool isCompleteHeliotisRuntime(const QString& root)
 {
     if (root.trimmed().isEmpty()) return false;
-
-    const QDir runtimeRoot(QDir::cleanPath(root));
-    const QStringList requiredFiles {
-        QStringLiteral("c4hdl/win64-x64/c/bin/C4HdlC.dll"),
-        QStringLiteral("c4hdl/win64-x64/genicam/bin/GenApi_MD_VC141_v3_2.dll"),
-        QStringLiteral("c4hdl/win64-x64/genicam/bin/GCBase_MD_VC141_v3_2.dll"),
-        QStringLiteral("c4hdl/win64-x64/genicam/bin/MathParser_MD_VC141_v3_2.dll"),
-        QStringLiteral("c4hdl/win64-x64/genicam/bin/XmlParser_MD_VC141_v3_2.dll"),
-        QStringLiteral("c4hdl/win64-x64/genicam/bin/Log_MD_VC141_v3_2.dll"),
-        QStringLiteral("c4hdl/win64-x64/genicam/bin/log4cpp_MD_VC141_v3_2.dll"),
-        QStringLiteral("c4hdl/win64-x64/genicam/bin/NodeMapData_MD_VC141_v3_2.dll"),
-        QStringLiteral("diaphus/win64-x64/diaphus.cti"),
-    };
-    for (const QString& relativePath : requiredFiles) {
-        if (!QFileInfo(runtimeRoot.filePath(relativePath)).isFile()) return false;
-    }
-    return true;
+    return heliotis::internal::C4UtilitySdkRuntime::fromRoot(
+        heliotisRuntimePath(root)).isRuntimeComplete();
 }
 
 /**
@@ -73,8 +66,10 @@ HeliotisRuntimeSelection makeHeliotisRuntimeSelection(const QString& root, const
     if (!c4UtilityEnvironment.endsWith(QDir::separator())) {
         c4UtilityEnvironment.append(QDir::separator());
     }
+    const auto layout = heliotis::internal::C4UtilitySdkRuntime::fromRoot(
+        heliotisRuntimePath(normalizedRoot));
     const QString diaphusProducer = QDir::toNativeSeparators(
-        QDir(normalizedRoot).filePath(QStringLiteral("diaphus/win64-x64/diaphus.cti")));
+        QString::fromStdString(layout.diaphusProducer.string()));
     return {normalizedRoot, c4UtilityEnvironment, diaphusProducer, source};
 }
 
@@ -99,8 +94,10 @@ QString comparableHeliotisRuntimePath(const QString& path)
  *         package-local runtime used on machines without C4Utility installed.
  * @throws std::runtime_error When no complete runtime candidate is available.
  * @note `HELIOTISC4_C4UTILITY_ROOT` is the explicit integration override. The
- *       ordinary vendor `C4UTILITY_ROOT`, standard Program Files roots, and
- *       the configured SDK precede the package fallback in that order.
+ *       ordinary vendor `C4UTILITY_ROOT`, the standard installation root
+ *       (`C:/Program Files/C4Utility` on Windows, `/opt/Heliotis/C4Utility`
+ *       on Linux), and the configured SDK precede the package fallback in
+ *       that order.
  */
 HeliotisRuntimeSelection selectHeliotisRuntime()
 {
@@ -134,6 +131,7 @@ HeliotisRuntimeSelection selectHeliotisRuntime()
                              << vendorEnvironmentRoot;
     }
 
+#if defined(Q_OS_WIN)
     for (const char* environmentName : {"ProgramW6432", "ProgramFiles"}) {
         const QString programFilesRoot = qEnvironmentVariable(environmentName).trimmed();
         if (programFilesRoot.isEmpty()) continue;
@@ -146,6 +144,16 @@ HeliotisRuntimeSelection selectHeliotisRuntime()
                 installedRoot, QStringLiteral("standard-installation"));
         }
     }
+#elif defined(Q_OS_LINUX)
+    const QString installedRoot = QStringLiteral("/opt/Heliotis/C4Utility");
+    const bool isPackageRoot = !packagedRuntimeRoot.isEmpty()
+        && comparableHeliotisRuntimePath(installedRoot).compare(
+            comparableHeliotisRuntimePath(packagedRuntimeRoot), Qt::CaseInsensitive) == 0;
+    if (isCompleteHeliotisRuntime(installedRoot) && !isPackageRoot) {
+        return makeHeliotisRuntimeSelection(
+            installedRoot, QStringLiteral("standard-installation"));
+    }
+#endif
 
     const QString configuredSdkRoot = QString::fromUtf8(HELIOTISC4_SDK_ROOT);
     if (isCompleteHeliotisRuntime(configuredSdkRoot)) {
@@ -368,8 +376,18 @@ private:
         std::lock_guard<std::mutex> lock(_systemMutex);
         if (!_system) {
             const HeliotisRuntimeSelection runtime = selectHeliotisRuntime();
+            QByteArray gentlPath = qgetenv("GENICAM_GENTL64_PATH");
+            const QByteArray diaphusDirectory =
+                QFileInfo(runtime.diaphusProducer).absolutePath().toUtf8();
+            const char pathSeparator = static_cast<char>(QDir::listSeparator().toLatin1());
+            if (gentlPath.isEmpty()) {
+                gentlPath = diaphusDirectory;
+            } else if (!gentlPath.split(pathSeparator).contains(diaphusDirectory)) {
+                gentlPath = diaphusDirectory + pathSeparator + gentlPath;
+            }
             if (!qputenv("C4UTILITY_ROOT", runtime.c4UtilityEnvironment.toUtf8())
-                || !qputenv("DIAPHUS_GENTL64_FILE", runtime.diaphusProducer.toUtf8())) {
+                || !qputenv("DIAPHUS_GENTL64_FILE", runtime.diaphusProducer.toUtf8())
+                || !qputenv("GENICAM_GENTL64_PATH", gentlPath)) {
                 throw std::runtime_error("Could not configure the selected C4Utility process environment.");
             }
 

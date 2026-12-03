@@ -5,7 +5,7 @@ HeliotisC4 is a C++17 device-runtime module for Heliotis heliInspect H8 systems 
 ## Targets and Options
 
 - `HeliotisC4::Core` provides SDK-neutral frame and feature contracts.
-- `HELIOTISC4_ENABLE_SDK=ON` adds the Windows C4Utility implementation.
+- `HELIOTISC4_ENABLE_SDK=ON` adds the Windows or Linux x64 C4Utility implementation.
 - `HELIOTISC4_BUILD_TESTS=ON` builds the standalone contract and SDK-layout tests.
 - The Playground package is widget-free: it links the widget-free runtime contract and Qt Core/Concurrent only, with no Qt Widgets, Resources widget/dialog library or OpenGL dependency.
 - An optional Playground adapter (`HELIOTISC4_BUILD_PLAYGROUND_ADAPTER=ON`) can be enabled only when the neutral GraphicsEngine contract target is available; it does not require the visualization renderer. Consumers that want owned frames include `Utility/PlaygroundAdapter/HeliotisGraphicsFrameStream.h` and link `HeliotisC4::PlaygroundAdapter`; conversion stays in `HeliotisC4GraphicsFrameAdapter`. The stream header uses the SDK-neutral frame contract and does not include C4Utility headers.
@@ -17,6 +17,8 @@ No proprietary SDK binary is stored in this repository.
 
 ```cmake
 set(HELIOTISC4_ENABLE_SDK ON CACHE BOOL "" FORCE)
+# Windows: C:/Program Files/C4Utility
+# Linux x64: /opt/Heliotis/C4Utility
 set(HELIOTISC4_C4UTILITY_ROOT "C:/Program Files/C4Utility" CACHE PATH "")
 add_subdirectory(path/to/HeliotisC4 HeliotisC4-build)
 target_link_libraries(consumer PRIVATE HeliotisC4::Core)
@@ -24,7 +26,7 @@ target_link_libraries(consumer PRIVATE HeliotisC4::Core)
 
 No Qt widget library is built or shipped. Device discovery, acquisition, parameters and diagnostics are driven through the session and its contracts; the Host device panel owns all presentation.
 
-The SDK-enabled implementation is currently Windows x64 only because that is the package layout resolved by CMake. The SDK-neutral frame contract and tests can build without the SDK.
+The SDK-enabled implementation resolves the vendor package on Windows x64 (`c4hdl/win64-x64`) and Linux x64 (`c4hdl/linux64-x64`). Other operating systems are not established. The SDK-neutral frame contract and tests can build without the SDK.
 
 ## Assembly evidence
 

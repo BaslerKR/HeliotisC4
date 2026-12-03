@@ -9,7 +9,20 @@ namespace {
 
 std::filesystem::path hdlRoot(const std::filesystem::path& root)
 {
+#if defined(__linux__)
+    return root / "c4hdl" / "linux64-x64";
+#else
     return root / "c4hdl" / "win64-x64";
+#endif
+}
+
+std::filesystem::path diaphusDirectory(const std::filesystem::path& root)
+{
+#if defined(__linux__)
+    return root / "diaphus" / "linux64-x64";
+#else
+    return root / "diaphus" / "win64-x64";
+#endif
 }
 
 } // namespace
@@ -21,6 +34,19 @@ C4UtilitySdkLayout C4UtilitySdkRuntime::fromRoot(const std::filesystem::path& ro
     layout.root = root;
     layout.c4HdlConfig = c4HdlRoot / "c" / "cmake" / "C4HdlCConfig.cmake";
     layout.c4HdlHeader = c4HdlRoot / "c" / "include" / "C4HdlC.h";
+#if defined(__linux__)
+    const auto c4HdlLibDir = c4HdlRoot / "c" / "lib";
+    const auto genicamBin = c4HdlRoot / "genicam" / "bin";
+    layout.c4HdlLibrary = c4HdlLibDir / "libC4HdlC.so";
+    layout.c4HdlRuntime = c4HdlLibDir / "libC4HdlC.so.1.4.3";
+    layout.genApiRuntime = genicamBin / "libGenApi_gcc48_v3_2.so";
+    layout.gcBaseRuntime = genicamBin / "libGCBase_gcc48_v3_2.so";
+    layout.mathParserRuntime = genicamBin / "libMathParser_gcc48_v3_2.so";
+    layout.xmlParserRuntime = genicamBin / "libXmlParser_gcc48_v3_2.so";
+    layout.logRuntime = genicamBin / "libLog_gcc48_v3_2.so";
+    layout.log4cppRuntime = genicamBin / "liblog4cpp_gcc48_v3_2.so";
+    layout.nodeMapDataRuntime = genicamBin / "libNodeMapData_gcc48_v3_2.so";
+#else
     layout.c4HdlLibrary = c4HdlRoot / "c" / "lib" / "C4HdlC.lib";
     layout.c4HdlRuntime = c4HdlRoot / "c" / "bin" / "C4HdlC.dll";
     layout.genApiRuntime = c4HdlRoot / "genicam" / "bin" / "GenApi_MD_VC141_v3_2.dll";
@@ -30,7 +56,8 @@ C4UtilitySdkLayout C4UtilitySdkRuntime::fromRoot(const std::filesystem::path& ro
     layout.logRuntime = c4HdlRoot / "genicam" / "bin" / "Log_MD_VC141_v3_2.dll";
     layout.log4cppRuntime = c4HdlRoot / "genicam" / "bin" / "log4cpp_MD_VC141_v3_2.dll";
     layout.nodeMapDataRuntime = c4HdlRoot / "genicam" / "bin" / "NodeMapData_MD_VC141_v3_2.dll";
-    layout.diaphusProducer = root / "diaphus" / "win64-x64" / "diaphus.cti";
+#endif
+    layout.diaphusProducer = diaphusDirectory(root) / "diaphus.cti";
     return layout;
 }
 

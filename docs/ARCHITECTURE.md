@@ -13,7 +13,7 @@ The public boundary is split into:
 
 ## SDK and Runtime Contract
 
-The validated C4Utility 1.12.0 / C4HdlC 1.4.2 development layout is:
+The validated C4Utility layouts are 1.12.0 / C4HdlC 1.4.2 on Windows x64 and 1.12.1 / C4HdlC 1.4.3 on Linux x64:
 
 ```text
 <C4Utility root>/
@@ -21,11 +21,17 @@ The validated C4Utility 1.12.0 / C4HdlC 1.4.2 development layout is:
 |-- c4hdl/win64-x64/c/{include,lib,bin}
 |-- c4hdl/win64-x64/genicam/bin
 `-- diaphus/win64-x64/diaphus.cti
+
+<C4Utility root>/
+|-- c4hdl/linux64-x64/c/cmake/C4HdlCConfig.cmake
+|-- c4hdl/linux64-x64/c/{include,lib}
+|-- c4hdl/linux64-x64/genicam/bin
+`-- diaphus/linux64-x64/diaphus.cti
 ```
 
-This package exposes a Windows x64 Release import target. Other operating systems or architectures require a vendor package with a matching CMake and runtime layout; they are not established by the current build.
+This package exposes a Windows x64 Release import target and a Linux x64 shared library (`libC4HdlC.so`). Other operating systems or architectures require a vendor package with a matching CMake and runtime layout; they are not established by the current build. The default installation roots are `C:/Program Files/C4Utility` on Windows and `/opt/Heliotis/C4Utility` on Linux.
 
-The selected runtime, whether installed or staged, must preserve the relative C4Hdl, GenICam, logging-backend, `NodeMapData`, and Diaphus producer layout. Before `C4Hdl_open`, `C4UTILITY_ROOT` must identify that selected root with the vendor-required trailing directory separator. Runtime validation must also confirm that `C4Hdl_getDiaphusLocation` resolves the intended producer. After open, the module logs the SDK-reported C4Hdl and Diaphus versions and the resolved producer. DLL presence alone is insufficient because delayed dependencies, version compatibility, and producer lookup are runtime contracts.
+The selected runtime, whether installed or staged, must preserve the relative C4Hdl, GenICam, logging-backend, `NodeMapData`, and Diaphus producer layout. Before `C4Hdl_open`, `C4UTILITY_ROOT` must identify that selected root with the vendor-required trailing directory separator, and `GENICAM_GENTL64_PATH` must include the selected Diaphus directory. Runtime validation must also confirm that `C4Hdl_getDiaphusLocation` resolves the intended producer. After open, the module logs the SDK-reported C4Hdl and Diaphus versions and the resolved producer. Library presence alone is insufficient because delayed dependencies, version compatibility, and producer lookup are runtime contracts.
 
 ## Device and Motion Lifecycle
 
