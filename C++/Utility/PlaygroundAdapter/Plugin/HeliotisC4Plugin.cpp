@@ -39,6 +39,22 @@ std::filesystem::path heliotisRuntimePath(const QString& root)
 }
 
 /**
+ * Converts a filesystem path to a native QString without a narrow-code-page
+ * round trip.
+ *
+ * @note MSVC `std::filesystem::path::string()` converts the native UTF-16 path
+ *       through the process ANSI code page. `QString::fromStdString` then reads
+ *       those bytes as UTF-8, so a non-ASCII Windows root (for example a
+ *       package fallback under a Korean user profile) becomes a broken
+ *       `DIAPHUS_GENTL64_FILE` or can throw.
+ */
+QString qStringFromFilesystemPath(const std::filesystem::path& path)
+{
+    return QDir::toNativeSeparators(
+        QString::fromStdU16String(path.u16string()));
+}
+
+/**
  * Checks the runtime files required by the module without opening C4Hdl.
  *
  * @param root Candidate C4Utility root.
@@ -68,8 +84,7 @@ HeliotisRuntimeSelection makeHeliotisRuntimeSelection(const QString& root, const
     }
     const auto layout = heliotis::internal::C4UtilitySdkRuntime::fromRoot(
         heliotisRuntimePath(normalizedRoot));
-    const QString diaphusProducer = QDir::toNativeSeparators(
-        QString::fromStdString(layout.diaphusProducer.string()));
+    const QString diaphusProducer = qStringFromFilesystemPath(layout.diaphusProducer);
     return {normalizedRoot, c4UtilityEnvironment, diaphusProducer, source};
 }
 
