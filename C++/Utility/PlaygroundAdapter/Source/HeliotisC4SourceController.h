@@ -3,6 +3,7 @@
 #include "DeviceRuntime/Contract/AbstractSourceController.h"
 #include "DeviceRuntime/Contract/DeviceConnectionControl.h"
 #include "DeviceRuntime/Contract/DeviceImageDiagnostics.h"
+#include "DeviceRuntime/Contract/DeviceObservationControl.h"
 #include "DeviceRuntime/Contract/DeviceParameterControl.h"
 #include "DeviceRuntime/Contract/FrameContextClient.h"
 #include "HeliotisC4System.h"
@@ -73,14 +74,22 @@ public:
      *       The caller confirms physical stage clearance before invoking it.
      */
     virtual bool initialize(Completion completion, std::function<bool()> cancelled = {}) = 0;
+    /**
+     * Runs motion-only StageInit without applying the reference profile.
+     *
+     * @note The sole entry of the declared stage-init tool; admission mirrors
+     *       the full-profile init so both exclusions stay identical except for
+     *       the profile writes initializeMotion never performs.
+     */
+    virtual bool initializeMotion(Completion completion) = 0;
 };
 
 /** Adapts worker-owned Heliotis frames, status, tools and parameters into the host contracts. */
 class HeliotisC4SourceController final
     : public AbstractSourceController, public IDeviceConnectionControl, public IDeviceParameterControl,
-      public IFrameContextClient, public IToolProvider, public IToolExecution {
+      public IDeviceObservationControl, public IFrameContextClient, public IToolProvider, public IToolExecution {
     Q_OBJECT
-    Q_INTERFACES(IDeviceConnectionControl IDeviceParameterControl IFrameContextClient IToolProvider IToolExecution)
+    Q_INTERFACES(IDeviceConnectionControl IDeviceParameterControl IDeviceObservationControl IFrameContextClient IToolProvider IToolExecution)
 
 public:
     void setFrameContextSource(std::shared_ptr<GraphicsFrameContextSource> source) override;
@@ -163,6 +172,21 @@ public:
     DeviceParameterResult releaseParameterChanges(std::string connectionId,
         std::string subscriptionId, IDeviceParameterControl::Completion completion) override;
 
+    /** @brief Copies the last committed compact observation snapshot. */
+    std::optional<DeviceObservationSnapshot> observationSnapshot() const override;
+    /** @brief Installs the single copied-snapshot listener; empty stops delivery. */
+    void subscribeObservations(Listener listener) override;
+    /**
+     * @brief Refreshes the observation cache with at most one task in flight.
+     * @return True when a sample task was admitted for the current connection.
+     * @note Coalesces ticks while a sample runs and marks cached data stale
+     *       instead of starting SDK work during explicit operations or
+     *       acquisition. Safe to call from the session owner thread.
+     */
+    bool refreshObservationsNow();
+    /** @brief Marks cached observations stale without starting SDK work. */
+    void markObservationsStale();
+
     /** Declares the module-init action alongside the host lifecycle tools. */
     QList<ToolDescriptor> toolDescriptors() const override;
     ApiResult<void> requestTool(const QString& name, int version, QJsonObject arguments,
@@ -199,6 +223,8 @@ signals:
 private:
     struct ToolCall;
     struct InitToolCall;
+    struct StageInitToolCall;
+    struct LightToolCall;
     struct ParameterWatch;
 
     /** Applies one controller mode and reports synchronous arm acceptance. */
@@ -237,6 +263,45 @@ private:
     [[nodiscard]] ToolDescriptor initToolDescriptor() const;
     /** Completes one accepted init call exactly once from the session result. */
     void finishInitTool(const std::shared_ptr<InitToolCall>& call, const QString& error);
+    /** Returns the admission code and reason when motion-only stage init is unavailable. */
+    [[nodiscard]] std::optional<std::pair<ApiErrorCode, QString>> stageInitUnavailable() const;
+    /** Builds the declared stage-init descriptor with its current availability. */
+    [[nodiscard]] ToolDescriptor stageInitToolDescriptor() const;
+    /** Completes one accepted stage-init call exactly once from the session result. */
+    void finishStageInitTool(const std::shared_ptr<StageInitToolCall>& call, const QString& error);
+    /** Returns the admission code and reason when the light action is unavailable. */
+    [[nodiscard]] std::optional<std::pair<ApiErrorCode, QString>> lightUnavailable() const;
+    /** Builds the declared light descriptor with its current availability. */
+    [[nodiscard]] ToolDescriptor lightToolDescriptor() const;
+    /** Completes one accepted light call exactly once from the readback result. */
+    void finishLightTool(const std::shared_ptr<LightToolCall>& call, bool succeeded,
+                         bool actualKnown, bool actual, const QString& error);
+    /**
+     * @brief Samples the device on the scheduler task without touching shared state.
+     * @note The scheduler's owner-thread completion consumes the result (success or
+     *       failure) behind the generation check; this helper only calls the device.
+     */
+    bool sampleObservation(const std::string& connection, heliotis::PanelObservation* sample,
+                           bool* restoreFailed, std::string* error);
+    /** Commits one device sample on the owner thread and notifies the listener. */
+    void publishObservation(heliotis::PanelObservation sample, bool restoreFailed,
+                            const std::string& expectedConnection, std::uint64_t generation);
+    /** @brief Applies the light transaction's authoritative readback on the owner thread. */
+    void publishLightState(bool known, bool on, const std::string& connection);
+    /** @brief Advances the observation generation, fencing every in-flight sample. */
+    void bumpObservationGeneration() { _observationGeneration.fetch_add(1, std::memory_order_relaxed); }
+    /** Clears the copied cache and notifies the listener with the cleared snapshot. */
+    void clearObservations();
+    /** @brief Admits one stage-init call through the shared confirmation flow. */
+    ApiResult<void> requestStageInitTool(const QString& callId, int version, QJsonObject arguments,
+                                         IToolExecution::Progress progress,
+                                         IToolProvider::Completion completion);
+    /** @brief Admits one light call and runs its route transaction off-thread. */
+    ApiResult<void> requestLightTool(const QString& callId, int version, QJsonObject arguments,
+                                     IToolExecution::Progress progress,
+                                     IToolProvider::Completion completion);
+    /** @brief Returns the cached light entry when it is fresh and available. */
+    [[nodiscard]] std::optional<DeviceObservationEntry> freshLightEntry() const;
     /** Queues one change for a watch and schedules the bounded drain. */
     void enqueueParameterChange(const std::shared_ptr<ParameterWatch>& watch,
                                 DeviceParameterChange change, std::string overflowReason);
@@ -273,8 +338,19 @@ private:
     HeliotisC4ControlBackend* _backend = nullptr;
     std::shared_ptr<ToolCall> _toolCall;
     std::shared_ptr<InitToolCall> _initToolCall;
+    std::shared_ptr<StageInitToolCall> _stageInitToolCall;
+    std::shared_ptr<LightToolCall> _lightToolCall;
+    mutable std::mutex _observationMutex;
+    std::optional<DeviceObservationSnapshot> _observationCache;
+    Listener _observationListener;
+    std::uint64_t _observationSequence = 0;
+    /** @brief Owner-thread-owned scheduler in-flight flag; only the completion clears it. */
+    bool _observationInFlight = false;
+    std::atomic<std::uint64_t> _observationGeneration{0};
     std::atomic<bool> _parameterBusy{false};
     QFuture<void> _parameterWork;
+    QFuture<void> _observationWork;
+    bool _observationRestoreFailedLogged = false;
     mutable std::mutex _stateMutex;
     QString _connectionId;
     std::map<std::string, DeviceParameterDescriptor> _observations;

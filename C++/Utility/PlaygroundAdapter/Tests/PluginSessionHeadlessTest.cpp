@@ -84,6 +84,24 @@ bool HeliotisC4Device::configureH8SurfaceExample(std::string* errorMessage,
 }
 void HeliotisC4Device::requestCancelInitialization() noexcept { fake::initCancelled.store(true); }
 bool HeliotisC4Device::initializeMotion(std::string*) { return fake::opened; }
+bool HeliotisC4Device::readPanelObservation(PanelObservation* output, std::string*) const
+{
+    if (output) *output = {};
+    return true;
+}
+std::optional<PanelFeatureInfo> HeliotisC4Device::panelFeatureInfo(const std::string&) const
+{
+    return std::nullopt;
+}
+void HeliotisC4Device::invalidatePanelMetadata() const {}
+bool HeliotisC4Device::setPanelLightOutput(bool, bool* actual, bool* actualKnown, std::string*,
+                                            bool* selectorRestored) const
+{
+    if (actual) *actual = false;
+    if (actualKnown) *actualKnown = true;
+    if (selectorRestored) *selectorRestored = true;
+    return true;
+}
 HeliotisC4::FeatureList HeliotisC4Device::readFeatures(std::string* errorMessage) const
 {
     if (errorMessage) errorMessage->clear();

@@ -1,4 +1,4 @@
-#include "HeliotisC4SourceController.h"
+﻿#include "HeliotisC4SourceController.h"
 #include "engine/GraphicsFrame.h"
 
 #include "Utility/PlaygroundAdapter/HeliotisGraphicsFrameStream.h"
@@ -6,6 +6,7 @@
 #include "DeviceRuntime/Contract/SessionFrame.h"
 
 #include <QByteArray>
+#include <QDateTime>
 #include <QDebug>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -106,6 +107,43 @@ struct HeliotisC4SourceController::InitToolCall {
     }
 };
 
+/** One accepted motion-only stage-init call; delivery happens exactly once. */
+struct HeliotisC4SourceController::StageInitToolCall {
+    QString callId;
+    IToolProvider::Completion completion;
+    std::atomic<bool> delivered{false};
+
+    /** Delivers the single completion unless it already ran or the session dropped it. */
+    void deliver(ApiResult<QJsonValue> result) noexcept
+    {
+        if (delivered.exchange(true)) return;
+        try {
+            if (completion) completion(std::move(result));
+        } catch (...) {
+            qWarning().noquote() << "[Heliotis C4] Stage-init tool consumer callback threw.";
+        }
+    }
+};
+
+/** One accepted light call; delivery happens exactly once. */
+struct HeliotisC4SourceController::LightToolCall {
+    QString callId;
+    IToolProvider::Completion completion;
+    bool desired = false;
+    std::atomic<bool> delivered{false};
+
+    /** Delivers the single completion unless it already ran or the session dropped it. */
+    void deliver(ApiResult<QJsonValue> result) noexcept
+    {
+        if (delivered.exchange(true)) return;
+        try {
+            if (completion) completion(std::move(result));
+        } catch (...) {
+            qWarning().noquote() << "[Heliotis C4] Light tool consumer callback threw.";
+        }
+    }
+};
+
 /** One bounded parameter change subscription and its undelivered queue. */
 struct HeliotisC4SourceController::ParameterWatch {
     std::string connectionId;
@@ -145,6 +183,9 @@ HeliotisC4SourceController::HeliotisC4SourceController(heliotis::HeliotisC4Devic
                 _connectionId = active ? QUuid::createUuid().toString(QUuid::WithoutBraces) : QString();
                 _observations.clear();
             }
+            // A new connection generation (or its end) invalidates every cached
+            // observation before the next sample can publish fresh values.
+            clearObservations();
             if (!active) terminateParameterWatches(QStringLiteral("Device is disconnected."));
             QMetaObject::invokeMethod(this, [this] { emit controlChanged(); }, Qt::QueuedConnection);
             return;
@@ -158,6 +199,9 @@ HeliotisC4SourceController::HeliotisC4SourceController(heliotis::HeliotisC4Devic
         }
         emit diagnosticAcquisitionChanged(active, QStringLiteral("heliotis"));
         if (active) {
+            // Acquisition admission suspends panel sampling from this moment;
+            // the generation bump fences any sample already in flight.
+            markObservationsStale();
             _framesInCurrentAcquisition.store(0);
             _diagnosticDelivered.store(0);
         }
@@ -239,6 +283,7 @@ HeliotisC4SourceController::~HeliotisC4SourceController()
     }
     // Accepted parameter work completes before the device facade is released.
     _parameterWork.waitForFinished();
+    _observationWork.waitForFinished();
     stop();
     if (_device && _statusCallbackId != 0) {
         _device->deregisterStatusCallback(_statusCallbackId);
@@ -327,6 +372,9 @@ bool HeliotisC4SourceController::startAcquisition(const heliotis::HeliotisC4Devi
         emit acquisitionError(message);
     }
     else {
+        // Sampling is suspended from the moment acquisition is admitted; the
+        // generation bump fences any sample that was already in flight.
+        markObservationsStale();
         const bool softwareTriggerAvailable = _device->isSoftwareTriggerAvailable();
         qInfo().noquote() << "[Heliotis C4] Acquisition arm completed."
                           << (continuous ? "Live" : "Single")
@@ -477,6 +525,11 @@ constexpr auto kInitToolName = "heliotis-c4.init";
 constexpr int kInitToolVersion = 1;
 constexpr auto kInitConfirmationArgument = "confirmed";
 constexpr auto kInitConfirmMessage = "StageInit can move the stage. Confirm that the cell is clear.";
+constexpr auto kStageInitToolName = "heliotis-c4.stage-init";
+constexpr auto kStageInitConfirmMessage =
+    "StageInit can move the stage. Confirm that the cell is clear.";
+constexpr auto kLightToolName = "heliotis-c4.light";
+constexpr auto kLightActionId = "light";
 
 /** Splits the SDK category text into the bounded tree path used by the API. */
 std::vector<std::string> categorySegments(const std::string& path)
@@ -665,11 +718,26 @@ void HeliotisC4SourceController::setControlBackend(HeliotisC4ControlBackend* bac
             QJsonObject{{QStringLiteral("effect"), QStringLiteral("unknown")}}));
         emit controlChanged();
     }
+    if (!backend && _stageInitToolCall) {
+        const auto call = std::exchange(_stageInitToolCall, {});
+        call->deliver(ApiResult<QJsonValue>::failure(ApiErrorCode::Unavailable,
+            QStringLiteral("The Heliotis session closed before Stage Init completed."),
+            QJsonObject{{QStringLiteral("effect"), QStringLiteral("unknown")}}));
+        emit controlChanged();
+    }
+    if (!backend && _lightToolCall) {
+        const auto call = std::exchange(_lightToolCall, {});
+        call->deliver(ApiResult<QJsonValue>::failure(ApiErrorCode::Unavailable,
+            QStringLiteral("The Heliotis session closed before the light completed."),
+            QJsonObject{{QStringLiteral("effect"), QStringLiteral("unknown")}}));
+        emit controlChanged();
+    }
 }
 
 bool HeliotisC4SourceController::externalBusy() const noexcept
 {
-    return _parameterBusy.load() || _toolCall != nullptr || _initToolCall != nullptr;
+    return _parameterBusy.load() || _toolCall != nullptr || _initToolCall != nullptr
+        || _stageInitToolCall != nullptr || _lightToolCall != nullptr;
 }
 
 QString HeliotisC4SourceController::connectionId() const
@@ -918,7 +986,8 @@ std::optional<std::pair<ApiErrorCode, QString>> HeliotisC4SourceController::init
             QStringLiteral("Reconnect after the failed acquisition stop before Init.")};
     if (_isGrabbing.load())
         return std::pair{ApiErrorCode::Busy, QStringLiteral("Stop the active acquisition before Init.")};
-    if (_parameterBusy.load() || _initToolCall || _backend->controlBusy())
+    if (_parameterBusy.load() || _initToolCall || _stageInitToolCall || _lightToolCall
+        || _backend->controlBusy())
         return std::pair{ApiErrorCode::Busy, QStringLiteral("Another Heliotis operation is active.")};
     return std::nullopt;
 }
@@ -969,7 +1038,7 @@ ToolDescriptor HeliotisC4SourceController::initToolDescriptor() const
 QList<ToolDescriptor> HeliotisC4SourceController::toolDescriptors() const
 {
     Q_ASSERT(QThread::currentThread() == thread());
-    return {initToolDescriptor()};
+    return {initToolDescriptor(), stageInitToolDescriptor(), lightToolDescriptor()};
 }
 
 ApiResult<void> HeliotisC4SourceController::requestTool(const QString& name, const int version,
@@ -983,6 +1052,12 @@ ApiResult<void> HeliotisC4SourceController::requestToolWithProgress(const QStrin
     IToolProvider::Completion completion)
 {
     Q_ASSERT(QThread::currentThread() == thread());
+    if (name == QLatin1String(kStageInitToolName))
+        return requestStageInitTool(callId, version, std::move(arguments), std::move(progress),
+                                    std::move(completion));
+    if (name == QLatin1String(kLightToolName))
+        return requestLightTool(callId, version, std::move(arguments), std::move(progress),
+                                std::move(completion));
     if (name != QLatin1String(kInitToolName))
         return ApiResult<void>::failure(ApiErrorCode::NotFound, QStringLiteral("The Heliotis module does not declare this tool."));
     if (version != kInitToolVersion)
@@ -1016,6 +1091,7 @@ ApiResult<void> HeliotisC4SourceController::requestToolWithProgress(const QStrin
     call->callId = callId;
     call->completion = std::move(completion);
     _initToolCall = call;
+    bumpObservationGeneration();
     emit controlChanged();
     const QPointer<HeliotisC4SourceController> guard(this);
     auto done = [guard, call](const QString& error) {
@@ -1040,6 +1116,11 @@ ApiResult<void> HeliotisC4SourceController::cancelTool(const QString& callId)
     if (callId.isEmpty() || !validApiIdentifier(callId))
         return ApiResult<void>::failure(ApiErrorCode::InvalidArgument,
             QStringLiteral("The accepted-call identity is invalid."));
+    if ((_stageInitToolCall && _stageInitToolCall->callId == callId)
+        || (_lightToolCall && _lightToolCall->callId == callId)) {
+        return ApiResult<void>::failure(ApiErrorCode::Unsupported,
+            QStringLiteral("This Heliotis operation does not support cancellation."));
+    }
     if (!_initToolCall || _initToolCall->callId != callId)
         return ApiResult<void>::failure(ApiErrorCode::NotFound,
             QStringLiteral("The Heliotis session holds no accepted Init call with that identity."));
@@ -1066,13 +1147,631 @@ void HeliotisC4SourceController::finishInitTool(const std::shared_ptr<InitToolCa
         QJsonObject{{QStringLiteral("effect"), QStringLiteral("unknown")}}));
 }
 
+std::optional<std::pair<ApiErrorCode, QString>> HeliotisC4SourceController::stageInitUnavailable() const
+{
+    if (!_backend)
+        return std::pair{ApiErrorCode::Unavailable, QStringLiteral("Device control has no session.")};
+    if (!_device || !_device->isOpened() || connectionId().isEmpty())
+        return std::pair{ApiErrorCode::Unavailable, QStringLiteral("Connect a device before Stage Init.")};
+    if (_device->requiresReconnect())
+        return std::pair{ApiErrorCode::Unavailable,
+            QStringLiteral("Reconnect after the failed acquisition stop before Stage Init.")};
+    if (_isGrabbing.load())
+        return std::pair{ApiErrorCode::Busy, QStringLiteral("Stop the active acquisition before Stage Init.")};
+    if (_parameterBusy.load() || _initToolCall || _stageInitToolCall || _lightToolCall
+        || _backend->controlBusy())
+        return std::pair{ApiErrorCode::Busy, QStringLiteral("Another Heliotis operation is active.")};
+    const auto command = _device->panelFeatureInfo("StageInit");
+    if (!command)
+        return std::pair{ApiErrorCode::Unavailable,
+            QStringLiteral("Stage Init capability has not been verified yet.")};
+    const bool commandWritable = command->access == heliotis::FeatureAccess::ReadWrite
+        || command->access == heliotis::FeatureAccess::WriteOnly;
+    if (command->type != heliotis::FeatureType::Command || !commandWritable)
+        return std::pair{ApiErrorCode::Unavailable,
+            QStringLiteral("StageInit is not an implemented writable command on this device.")};
+    const auto status = _device->panelFeatureInfo("StageInitialized");
+    const bool statusReadable = status && status->access == heliotis::FeatureAccess::ReadWrite
+        || status && status->access == heliotis::FeatureAccess::ReadOnly;
+    if (!status || (status->type != heliotis::FeatureType::Integer
+                    && status->type != heliotis::FeatureType::Boolean) || !statusReadable)
+        return std::pair{ApiErrorCode::Unavailable,
+            QStringLiteral("StageInitialized completion state is not readable on this device.")};
+    return std::nullopt;
+}
+
+ToolDescriptor HeliotisC4SourceController::stageInitToolDescriptor() const
+{
+    ToolDescriptor descriptor;
+    descriptor.name = QString::fromLatin1(kStageInitToolName);
+    descriptor.version = kInitToolVersion;
+    descriptor.title = QStringLiteral("Initialize stage");
+    descriptor.description = QStringLiteral(
+        "Run motion-only StageInit without applying the capture profile. "
+        "This can move the stage; the call requires an explicit confirm and the "
+        "cell must be clear. It is refused while acquisition is armed, while "
+        "another operation is active, or before a device is connected. "
+        "Presets, trigger, illumination and processing are not changed.");
+    descriptor.effect = ToolEffect::Device;
+    descriptor.egress = ToolEgress::Metadata;
+    descriptor.inputSchema = QJsonObject{
+        {QStringLiteral("type"), QStringLiteral("object")},
+        {QStringLiteral("properties"), QJsonObject{
+            {QString::fromLatin1(kInitConfirmationArgument), QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("boolean")},
+                {QStringLiteral("format"), QStringLiteral("confirm")},
+                {QStringLiteral("description"), QString::fromLatin1(kStageInitConfirmMessage)}}},
+            {QStringLiteral("connectionId"), QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("string")},
+                {QStringLiteral("description"), QStringLiteral("Exact active connection.")}}},
+        }},
+        {QStringLiteral("additionalProperties"), false},
+    };
+    descriptor.outputSchema = QJsonObject{
+        {QStringLiteral("type"), QStringLiteral("object")},
+        {QStringLiteral("properties"), QJsonObject{
+            {QStringLiteral("initialized"), QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}}},
+        }},
+        {QStringLiteral("required"), QJsonArray{QStringLiteral("initialized")}},
+        {QStringLiteral("additionalProperties"), false},
+    };
+    descriptor.presentation = {QStringLiteral("stage-init"), QStringLiteral("stage-init"),
+        QStringLiteral("toolbar"), 10};
+    descriptor.cancellable = false;
+    const auto unavailable = stageInitUnavailable();
+    descriptor.available = !unavailable.has_value();
+    descriptor.unavailableReason = unavailable ? unavailable->second : QString{};
+    return descriptor;
+}
+
+void HeliotisC4SourceController::finishStageInitTool(const std::shared_ptr<StageInitToolCall>& call,
+                                                     const QString& error)
+{
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (_stageInitToolCall == call) _stageInitToolCall.reset();
+    emit controlChanged();
+    if (error.isEmpty()) {
+        call->deliver(ApiResult<QJsonValue>::success(QJsonObject{{QStringLiteral("initialized"), true}}));
+        return;
+    }
+    call->deliver(ApiResult<QJsonValue>::failure(ApiErrorCode::Internal, error,
+        QJsonObject{{QStringLiteral("effect"), QStringLiteral("unknown")}}));
+}
+
+ApiResult<void> HeliotisC4SourceController::requestStageInitTool(
+    const QString& callId, const int version, QJsonObject arguments,
+    IToolExecution::Progress progress, IToolProvider::Completion completion)
+{
+    if (version != kInitToolVersion)
+        return ApiResult<void>::failure(ApiErrorCode::Unsupported, QStringLiteral("The Heliotis stage-init tool version is unsupported."));
+    if (!completion)
+        return ApiResult<void>::failure(ApiErrorCode::InvalidArgument, QStringLiteral("A copied completion is required."));
+    const auto confirmation = arguments.value(QString::fromLatin1(kInitConfirmationArgument));
+    if (!confirmation.isUndefined() && !confirmation.isBool())
+        return ApiResult<void>::failure(ApiErrorCode::InvalidArgument,
+            QStringLiteral("The Stage Init confirmation must be a boolean."));
+    if (!callId.isEmpty() && _stageInitToolCall && _stageInitToolCall->callId == callId)
+        return ApiResult<void>::failure(ApiErrorCode::Conflict,
+            QStringLiteral("The same Stage Init call identity is already active."));
+    const auto unavailable = stageInitUnavailable();
+    if (unavailable)
+        return ApiResult<void>::failure(unavailable->first, unavailable->second);
+    const auto connectionArgument = arguments.value(QStringLiteral("connectionId"));
+    if (!connectionArgument.isUndefined()) {
+        if (!connectionArgument.isString() || connectionArgument.toString().isEmpty())
+            return ApiResult<void>::failure(ApiErrorCode::InvalidArgument,
+                QStringLiteral("The Stage Init connection must be a non-empty string."));
+        if (connectionArgument.toString().toStdString() != connectionId().toStdString())
+            return ApiResult<void>::failure(ApiErrorCode::Conflict,
+                QStringLiteral("The Stage Init connection is no longer active; observe it again."));
+    }
+    if (!confirmation.toBool()) {
+        completion(argumentRequiredFailure(QString::fromLatin1(kInitConfirmationArgument),
+            QStringLiteral("confirm"), QString::fromLatin1(kStageInitConfirmMessage)));
+        return ApiResult<void>::success();
+    }
+    if (!_backend)
+        return ApiResult<void>::failure(ApiErrorCode::Unavailable, QStringLiteral("Device control has no session."));
+
+    auto call = std::make_shared<StageInitToolCall>();
+    call->callId = callId;
+    call->completion = std::move(completion);
+    _stageInitToolCall = call;
+    bumpObservationGeneration();
+    emit controlChanged();
+    const QPointer<HeliotisC4SourceController> guard(this);
+    auto done = [guard, call](const QString& error) {
+        if (guard) guard->finishStageInitTool(call, error);
+    };
+    if (!_backend->initializeMotion(done)) {
+        if (_stageInitToolCall == call) _stageInitToolCall.reset();
+        emit controlChanged();
+        return ApiResult<void>::failure(ApiErrorCode::Busy,
+            QStringLiteral("The Heliotis session did not admit Stage Init."));
+    }
+    if (progress) {
+        progress(ApiProgress{QStringLiteral("initializing"),
+            QStringLiteral("Initializing stage; the stage may move."), 0, 0, false});
+    }
+    return ApiResult<void>::success();
+}
+
+std::optional<std::pair<ApiErrorCode, QString>> HeliotisC4SourceController::lightUnavailable() const
+{
+    if (!_backend)
+        return std::pair{ApiErrorCode::Unavailable, QStringLiteral("Device control has no session.")};
+    if (!_device || !_device->isOpened() || connectionId().isEmpty())
+        return std::pair{ApiErrorCode::Unavailable, QStringLiteral("Connect a device before using the light.")};
+    if (_device->requiresReconnect())
+        return std::pair{ApiErrorCode::Unavailable,
+            QStringLiteral("Reconnect after the failed acquisition stop before using the light.")};
+    if (_isGrabbing.load())
+        return std::pair{ApiErrorCode::Busy, QStringLiteral("Stop the active acquisition before using the light.")};
+    if (_parameterBusy.load() || _initToolCall || _stageInitToolCall || _lightToolCall
+        || _backend->controlBusy())
+        return std::pair{ApiErrorCode::Busy, QStringLiteral("Another Heliotis operation is active.")};
+    if (freshLightEntry()) return std::nullopt;
+    std::lock_guard<std::mutex> lock(_observationMutex);
+    if (_observationCache) {
+        for (const auto& entry : _observationCache->entries) {
+            if (entry.id == kLightActionId && !entry.unavailableReason.empty()) {
+                return std::pair{ApiErrorCode::Unavailable,
+                    QString::fromStdString(entry.unavailableReason)};
+            }
+        }
+    }
+    return std::pair{ApiErrorCode::Unavailable,
+        QStringLiteral("The light output cannot be observed yet.")};
+}
+
+ToolDescriptor HeliotisC4SourceController::lightToolDescriptor() const
+{
+    ToolDescriptor descriptor;
+    descriptor.name = QString::fromLatin1(kLightToolName);
+    descriptor.version = kInitToolVersion;
+    descriptor.title = QStringLiteral("Light");
+    descriptor.description = QStringLiteral(
+        "Sets the UserOutput0 light output for LightController0 and reports the "
+        "confirmed readback. Routing and brightness are never changed; the call "
+        "is refused while acquisition is armed or the route cannot be observed.");
+    descriptor.effect = ToolEffect::Device;
+    descriptor.egress = ToolEgress::Metadata;
+    descriptor.inputSchema = QJsonObject{
+        {QStringLiteral("type"), QStringLiteral("object")},
+        {QStringLiteral("properties"), QJsonObject{
+            {QStringLiteral("on"), QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("boolean")},
+                {QStringLiteral("description"), QStringLiteral("Desired light output state.")}}},
+            {QStringLiteral("connectionId"), QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("string")},
+                {QStringLiteral("description"), QStringLiteral("Exact active connection.")}}},
+        }},
+        {QStringLiteral("required"), QJsonArray{QStringLiteral("connectionId"), QStringLiteral("on")}},
+        {QStringLiteral("additionalProperties"), false},
+    };
+    descriptor.outputSchema = QJsonObject{
+        {QStringLiteral("type"), QStringLiteral("object")},
+        {QStringLiteral("properties"), QJsonObject{
+            {QStringLiteral("on"), QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}}},
+        }},
+        {QStringLiteral("required"), QJsonArray{QStringLiteral("on")}},
+        {QStringLiteral("additionalProperties"), false},
+    };
+    descriptor.presentation = {QString::fromLatin1(kLightActionId), QStringLiteral("light"),
+        QStringLiteral("toolbar"), 20};
+    descriptor.cancellable = false;
+    const auto unavailable = lightUnavailable();
+    descriptor.available = !unavailable.has_value();
+    descriptor.unavailableReason = unavailable ? unavailable->second : QString{};
+    return descriptor;
+}
+
+void HeliotisC4SourceController::finishLightTool(const std::shared_ptr<LightToolCall>& call,
+                                                 const bool succeeded, const bool actualKnown,
+                                                 const bool actual, const QString& error)
+{
+    if (_lightToolCall == call) _lightToolCall.reset();
+    emit controlChanged();
+    if (succeeded) {
+        call->deliver(ApiResult<QJsonValue>::success(
+            QJsonObject{{QStringLiteral("on"), actual}}));
+        return;
+    }
+    QJsonObject details{{QStringLiteral("effect"), QStringLiteral("unknown")}};
+    if (actualKnown) details.insert(QStringLiteral("on"), actual);
+    call->deliver(ApiResult<QJsonValue>::failure(ApiErrorCode::Internal,
+        error.isEmpty() ? QStringLiteral("The light output could not be confirmed.") : error,
+        details));
+}
+
+ApiResult<void> HeliotisC4SourceController::requestLightTool(
+    const QString& callId, const int version, QJsonObject arguments,
+    IToolExecution::Progress progress, IToolProvider::Completion completion)
+{
+    if (version != kInitToolVersion)
+        return ApiResult<void>::failure(ApiErrorCode::Unsupported, QStringLiteral("The Heliotis light tool version is unsupported."));
+    if (!completion)
+        return ApiResult<void>::failure(ApiErrorCode::InvalidArgument, QStringLiteral("A copied completion is required."));
+    const auto desiredArgument = arguments.value(QStringLiteral("on"));
+    if (desiredArgument.isUndefined())
+        return ApiResult<void>::failure(ApiErrorCode::InvalidArgument,
+            QStringLiteral("The desired light state is required."));
+    if (!desiredArgument.isBool())
+        return ApiResult<void>::failure(ApiErrorCode::InvalidArgument,
+            QStringLiteral("The desired light state must be a boolean."));
+    const auto connectionArgument = arguments.value(QStringLiteral("connectionId"));
+    if (connectionArgument.isUndefined() || !connectionArgument.isString()
+        || connectionArgument.toString().isEmpty())
+        return ApiResult<void>::failure(ApiErrorCode::InvalidArgument,
+            QStringLiteral("The light connection is required."));
+    if (!callId.isEmpty() && _lightToolCall && _lightToolCall->callId == callId)
+        return ApiResult<void>::failure(ApiErrorCode::Conflict,
+            QStringLiteral("The same light call identity is already active."));
+    const auto unavailable = lightUnavailable();
+    if (unavailable) {
+        return ApiResult<void>::failure(unavailable->first, unavailable->second);
+    }
+    if (connectionArgument.toString().toStdString() != connectionId().toStdString())
+        return ApiResult<void>::failure(ApiErrorCode::Conflict,
+            QStringLiteral("The light connection is no longer active; observe it again."));
+
+    auto call = std::make_shared<LightToolCall>();
+    call->callId = callId;
+    call->completion = std::move(completion);
+    call->desired = desiredArgument.toBool();
+    _lightToolCall = call;
+    bumpObservationGeneration();
+    _parameterBusy.store(true);
+    emit controlChanged();
+    const bool desired = call->desired;
+    const std::string connection = connectionId().toStdString();
+    _parameterWork = QtConcurrent::run([this, call, desired, connection] {
+        bool actual = false;
+        bool actualKnown = false;
+        bool selectorRestored = true;
+        std::string error;
+        bool written = false;
+        try {
+            written = _device && _device->setPanelLightOutput(desired, &actual, &actualKnown,
+                                                              &error, &selectorRestored);
+        } catch (const std::exception& exception) {
+            error = exception.what();
+        } catch (...) {
+            error = "An unknown exception occurred while writing the Heliotis light output.";
+        }
+        _parameterBusy.store(false);
+        emit controlChanged();
+        QMetaObject::invokeMethod(this, [this, call, written, actualKnown, actual, selectorRestored,
+                                         connection, error] {
+            // The authoritative readback lands before completion; a failed restore or
+            // unknown effect invalidates the cached switch state instead of leaving
+            // a fresh-looking readback. One coalesced scheduler sample follows.
+            publishLightState(written && selectorRestored && actualKnown, actual, connection);
+            finishLightTool(call, written, actualKnown, actual, QString::fromStdString(error));
+            refreshObservationsNow();
+        }, Qt::QueuedConnection);
+    });
+    if (progress) {
+        progress(ApiProgress{QStringLiteral("light"),
+            desired ? QStringLiteral("Turning light on.") : QStringLiteral("Turning light off."),
+            0, 0, false});
+    }
+    return ApiResult<void>::success();
+}
+
+// --- Compact observations ----------------------------------------------
+
+std::optional<DeviceObservationSnapshot> HeliotisC4SourceController::observationSnapshot() const
+{
+    std::lock_guard<std::mutex> lock(_observationMutex);
+    return _observationCache;
+}
+
+void HeliotisC4SourceController::subscribeObservations(Listener listener)
+{
+    std::optional<DeviceObservationSnapshot> current;
+    {
+        std::lock_guard<std::mutex> lock(_observationMutex);
+        _observationListener = listener;
+        current = _observationCache;
+    }
+    if (listener && current) {
+        try {
+            listener(*current);
+        } catch (...) {
+            qWarning().noquote() << "[Heliotis C4] Observation consumer callback threw.";
+        }
+    }
+}
+
+void HeliotisC4SourceController::clearObservations()
+{
+    bumpObservationGeneration();
+    Listener listener;
+    DeviceObservationSnapshot cleared;
+    {
+        std::lock_guard<std::mutex> lock(_observationMutex);
+        _observationRestoreFailedLogged = false;
+        if (_observationCache && _observationCache->connectionId.empty()
+            && _observationCache->entries.empty()) {
+            return;
+        }
+        if (_observationSequence == 0) {
+            // No real snapshot ever published: the initial empty state stays absent.
+            _observationCache.reset();
+            return;
+        }
+        cleared.sequence = ++_observationSequence;
+        _observationCache = cleared;
+        listener = _observationListener;
+    }
+    if (!listener) return;
+    try {
+        listener(std::move(cleared));
+    } catch (...) {
+        qWarning().noquote() << "[Heliotis C4] Observation consumer callback threw.";
+    }
+}
+
+void HeliotisC4SourceController::publishObservation(heliotis::PanelObservation sample,
+                                                    const bool restoreFailed,
+                                                    const std::string& expectedConnection,
+                                                    const std::uint64_t generation)
+{
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (generation != _observationGeneration.load(std::memory_order_relaxed)) {
+        qInfo().noquote() << "[Heliotis C4] Dropped a superseded observation sample.";
+        return;
+    }
+    if (_isGrabbing.load()) {
+        markObservationsStale();
+        return;
+    }
+    const std::string connection = connectionId().toStdString();
+    if (connection.empty() || connection != expectedConnection) {
+        qInfo().noquote() << "[Heliotis C4] Dropped a late observation for a superseded connection.";
+        return;
+    }
+    DeviceObservationSnapshot snapshot;
+    snapshot.connectionId = connection;
+    snapshot.observedUnixMs = QDateTime::currentMSecsSinceEpoch();
+    snapshot.entries.reserve(sample.entries.size());
+    for (const auto& raw : sample.entries) {
+        DeviceObservationEntry entry;
+        entry.id = raw.id;
+        entry.label = raw.label;
+        entry.sourceFeature = raw.sourceFeature;
+        entry.unit = raw.unit;
+        entry.kind = raw.kind == heliotis::PanelObservationKind::Integer
+            ? DeviceObservationKind::Integer
+            : raw.kind == heliotis::PanelObservationKind::Float ? DeviceObservationKind::Float
+            : raw.kind == heliotis::PanelObservationKind::Boolean ? DeviceObservationKind::Boolean
+                                                                  : DeviceObservationKind::String;
+        entry.tone = raw.tone == heliotis::PanelObservationTone::Positive
+            ? DeviceObservationTone::Positive
+            : raw.tone == heliotis::PanelObservationTone::Active ? DeviceObservationTone::Active
+            : raw.tone == heliotis::PanelObservationTone::Attention ? DeviceObservationTone::Attention
+                                                                    : DeviceObservationTone::Neutral;
+        entry.placement = raw.placement == heliotis::PanelObservationPlacement::Telemetry
+            ? DeviceObservationPlacement::Telemetry
+            : raw.placement == heliotis::PanelObservationPlacement::ActionState
+                ? DeviceObservationPlacement::ActionState : DeviceObservationPlacement::Indicator;
+        entry.iconId = raw.icon;
+        entry.supported = raw.supported;
+        entry.available = raw.available && !restoreFailed;
+        entry.quality = entry.available ? DeviceObservationQuality::Fresh
+            : restoreFailed ? DeviceObservationQuality::Unknown : DeviceObservationQuality::Unknown;
+        entry.unavailableReason = restoreFailed
+            ? "The selector could not be restored; the sample is invalid."
+            : raw.unavailableReason;
+        if (entry.available && raw.value) entry.value = *raw.value;
+        snapshot.entries.push_back(std::move(entry));
+    }
+    snapshot.sequence = 1; // Placeholder for validation; the real sequence is assigned under the lock below.
+    std::string validationError;
+    if (!deviceObservationSnapshotValid(snapshot, &validationError)) {
+        qWarning().noquote() << "[Heliotis C4] Dropped an invalid observation snapshot:"
+                             << QString::fromStdString(validationError);
+        return;
+    }
+
+    Listener listener;
+    {
+        std::lock_guard<std::mutex> lock(_observationMutex);
+        const auto previous = _observationCache;
+        const bool becameInvalid = restoreFailed && !_observationRestoreFailedLogged;
+        _observationRestoreFailedLogged = restoreFailed;
+        snapshot.sequence = ++_observationSequence;
+        if (previous) {
+            for (const auto& entry : snapshot.entries) {
+                const auto before = std::find_if(previous->entries.cbegin(), previous->entries.cend(),
+                    [&entry](const DeviceObservationEntry& candidate) {
+                        return candidate.id == entry.id;
+                    });
+                if (before != previous->entries.cend() && before->available && !entry.available) {
+                    qWarning().noquote() << "[Heliotis C4] Observation" << QString::fromStdString(entry.id)
+                                         << "became unavailable:"
+                                         << QString::fromStdString(entry.unavailableReason);
+                }
+            }
+        }
+        if (becameInvalid) {
+            qWarning().noquote() << "[Heliotis C4] Observation selector restore failed; "
+                                    "the sample was invalidated.";
+        }
+        _observationCache = snapshot;
+        listener = _observationListener;
+    }
+    if (!listener) return;
+    try {
+        listener(std::move(snapshot));
+    } catch (...) {
+        qWarning().noquote() << "[Heliotis C4] Observation consumer callback threw.";
+    }
+}
+
+void HeliotisC4SourceController::markObservationsStale()
+{
+    bumpObservationGeneration();
+    Listener listener;
+    DeviceObservationSnapshot stale;
+    {
+        std::lock_guard<std::mutex> lock(_observationMutex);
+        if (!_observationCache || _observationCache->connectionId.empty()) return;
+        const bool anyFresh = std::any_of(_observationCache->entries.cbegin(),
+            _observationCache->entries.cend(), [](const DeviceObservationEntry& entry) {
+                return entry.quality == DeviceObservationQuality::Fresh;
+            });
+        if (!anyFresh) return;
+        stale = *_observationCache;
+        for (auto& entry : stale.entries) {
+            entry.available = false;
+            if (entry.quality == DeviceObservationQuality::Fresh)
+                entry.quality = DeviceObservationQuality::Stale;
+        }
+        stale.sequence = ++_observationSequence;
+        _observationCache = stale;
+        listener = _observationListener;
+    }
+    if (!listener) return;
+    try {
+        listener(std::move(stale));
+    } catch (...) {
+        qWarning().noquote() << "[Heliotis C4] Observation consumer callback threw.";
+    }
+}
+
+void HeliotisC4SourceController::publishLightState(const bool known, const bool on,
+                                                    const std::string& connection)
+{
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (connectionId().toStdString() != connection) return;
+    Listener listener;
+    DeviceObservationSnapshot snapshot;
+    {
+        std::lock_guard<std::mutex> lock(_observationMutex);
+        if (!_observationCache || _observationCache->connectionId != connection) return;
+        snapshot = *_observationCache;
+        bool found = false;
+        for (auto& entry : snapshot.entries) {
+            if (entry.id != kLightActionId) continue;
+            found = true;
+            if (known) {
+                entry.available = true;
+                entry.quality = DeviceObservationQuality::Fresh;
+                entry.value = on;
+                entry.unavailableReason.clear();
+            } else {
+                entry.available = false;
+                entry.quality = DeviceObservationQuality::Unknown;
+                entry.value.reset();
+                entry.unavailableReason = "The light output could not be confirmed.";
+            }
+        }
+        if (!found) return;
+        snapshot.observedUnixMs = QDateTime::currentMSecsSinceEpoch();
+        snapshot.sequence = ++_observationSequence;
+        std::string validationError;
+        if (!deviceObservationSnapshotValid(snapshot, &validationError)) {
+            qWarning().noquote() << "[Heliotis C4] Dropped an invalid light observation:"
+                                 << QString::fromStdString(validationError);
+            return;
+        }
+        _observationCache = snapshot;
+        listener = _observationListener;
+    }
+    if (!listener) return;
+    try {
+        listener(std::move(snapshot));
+    } catch (...) {
+        qWarning().noquote() << "[Heliotis C4] Observation consumer callback threw.";
+    }
+}
+
+bool HeliotisC4SourceController::sampleObservation(const std::string& connection,
+                                                   heliotis::PanelObservation* sample,
+                                                   bool* restoreFailed, std::string* error)
+{
+    static_cast<void>(connection);
+    if (!_device || !sample) return false;
+    bool sampled = false;
+    try {
+        sampled = _device->readPanelObservation(sample, error);
+    } catch (const std::exception& exception) {
+        qWarning().noquote() << "[Heliotis C4] Panel observation failed:" << exception.what();
+        return false;
+    } catch (...) {
+        qWarning().noquote() << "[Heliotis C4] Panel observation failed unexpectedly.";
+        return false;
+    }
+    if (restoreFailed) *restoreFailed = sample->selectorRestoreFailed;
+    return sampled;
+}
+
+bool HeliotisC4SourceController::refreshObservationsNow()
+{
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (!_device || connectionId().isEmpty()) return false;
+    const bool busy = _parameterBusy.load() || _toolCall || _initToolCall || _stageInitToolCall
+        || _lightToolCall || (_backend && _backend->controlBusy()) || _isGrabbing.load()
+        || _device->requiresReconnect();
+    if (busy) {
+        markObservationsStale();
+        return false;
+    }
+    if (_observationInFlight) return false;
+    _observationInFlight = true;
+    const std::string connection = connectionId().toStdString();
+    const std::uint64_t generation = _observationGeneration.load(std::memory_order_relaxed);
+    _observationWork = QtConcurrent::run([this, connection, generation] {
+        heliotis::PanelObservation sample;
+        bool restoreFailed = false;
+        std::string error;
+        const bool sampled = sampleObservation(connection, &sample, &restoreFailed, &error);
+        QMetaObject::invokeMethod(this, [this, result = std::move(sample), sampled, restoreFailed,
+                                         error = std::move(error), connection, generation] {
+            // Both outcomes complete here on the owner thread: the in-flight flag is
+            // consumed first, then the generation fence gates every state change.
+            _observationInFlight = false;
+            if (generation != _observationGeneration.load(std::memory_order_relaxed)) {
+                qInfo().noquote() << "[Heliotis C4] Dropped a superseded observation completion.";
+                return;
+            }
+            if (!sampled) {
+                if (!error.empty()) {
+                    qInfo().noquote() << "[Heliotis C4] Panel observation suspended:"
+                                      << QString::fromStdString(error);
+                }
+                markObservationsStale();
+                return;
+            }
+            publishObservation(std::move(result), restoreFailed, connection, generation);
+        }, Qt::QueuedConnection);
+    });
+    return true;
+}
+
+std::optional<DeviceObservationEntry> HeliotisC4SourceController::freshLightEntry() const
+{
+    std::lock_guard<std::mutex> lock(_observationMutex);
+    if (!_observationCache || _observationCache->connectionId.empty()) return std::nullopt;
+    for (const auto& entry : _observationCache->entries) {
+        if (entry.id == kLightActionId && entry.supported && entry.available
+            && entry.quality == DeviceObservationQuality::Fresh) {
+            return entry;
+        }
+    }
+    return std::nullopt;
+}
+
 // --- Device parameters ---------------------------------------------------
 
 DeviceParameterResult HeliotisC4SourceController::parameterAdmission(const bool softwareTrigger)
 {
     Q_ASSERT(QThread::currentThread() == thread());
     // A pending device.single may wait for exactly this FrameStart command.
-    if (_parameterBusy.load() || (!softwareTrigger && _toolCall) || (_backend && _backend->controlBusy())) {
+    if (_parameterBusy.load() || (!softwareTrigger && (_toolCall || _stageInitToolCall || _lightToolCall))
+        || (_backend && _backend->controlBusy())) {
         return parameterFailure(ParameterError::Busy, "A GUI or API control operation is active.");
     }
     if (!_device || !_device->isOpened() || connectionId().isEmpty()) {
@@ -1276,6 +1975,9 @@ DeviceParameterResult HeliotisC4SourceController::requestParameter(
                                     // publish the complete re-observed tree.
                                     publishParameterSnapshot(readback);
                                 }
+                                // The compact observations converge through the single
+                                // scheduler after this write completes (below), so the
+                                // write itself never waits for selector transactions.
                                 if (const auto* observed = readbackError.empty()
                                         ? findFeature(readback, target.name) : nullptr) {
                                     result.descriptor = observeParameter(*observed, target.connectionId);
@@ -1307,6 +2009,11 @@ DeviceParameterResult HeliotisC4SourceController::requestParameter(
         emit controlChanged();
         if (applied && !softwareTrigger) emit parametersApplied();
         completeParameter(completion, std::move(result));
+        if (applied && !softwareTrigger) {
+            // One coalesced scheduler sample converges the panel observations
+            // after the write has completed, off its critical path.
+            QMetaObject::invokeMethod(this, [this] { refreshObservationsNow(); }, Qt::QueuedConnection);
+        }
     });
     return {};
 }

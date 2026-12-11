@@ -6,8 +6,10 @@
 
 #include "Tools/ToolProvider.h"
 
+#include <algorithm>
 #include <atomic>
 #include <functional>
+#include <map>
 #include <iostream>
 #include <mutex>
 #include <optional>
@@ -26,6 +28,17 @@ std::atomic<int> triggers{0};
 std::atomic<int> initializations{0};
 std::atomic<bool> initSucceeds{true};
 std::atomic<bool> initCancelled{false};
+std::atomic<int> motionInitializations{0};
+std::atomic<bool> motionSucceeds{true};
+std::atomic<int> panelReads{0};
+std::atomic<int> panelDelayMs{0};
+bool panelFails = false;
+heliotis::PanelObservation panelObservation;
+std::atomic<int> lightWrites{0};
+bool lightState = false;
+enum class LightMode { None, Unknown, Mismatch, WriteFail };
+LightMode lightMode = LightMode::None;
+std::map<std::string, heliotis::PanelFeatureInfo> panelFeatureInfoMap; // filled in main()
 heliotis::HeliotisC4Device::StatusCallback status;
 heliotis::HeliotisC4Device::FrameCallback frame;
 } // namespace fake
@@ -84,6 +97,63 @@ bool HeliotisC4Device::configureH8SurfaceExample(std::string* errorMessage,
     return true;
 }
 void HeliotisC4Device::requestCancelInitialization() noexcept { fake::initCancelled.store(true); }
+bool HeliotisC4Device::initializeMotion(std::string* errorMessage)
+{
+    ++fake::motionInitializations;
+    if (!fake::motionSucceeds.load()) {
+        if (errorMessage) *errorMessage = "The fixture motion initialization failed.";
+        return false;
+    }
+    return true;
+}
+bool HeliotisC4Device::readPanelObservation(PanelObservation* output, std::string* errorMessage) const
+{
+    const int delay = fake::panelDelayMs.load();
+    if (delay > 0) QThread::msleep(static_cast<unsigned long>(delay));
+    ++fake::panelReads;
+    if (fake::panelFails) {
+        if (errorMessage) *errorMessage = "Panel observation is suspended in the fixture.";
+        return false;
+    }
+    if (output) {
+        *output = fake::panelObservation;
+        for (auto& entry : output->entries) {
+            if (entry.id == "light") entry.value = fake::lightState;
+        }
+    }
+    return true;
+}
+std::optional<PanelFeatureInfo> HeliotisC4Device::panelFeatureInfo(const std::string& name) const
+{
+    const auto found = fake::panelFeatureInfoMap.find(name);
+    if (found == fake::panelFeatureInfoMap.end()) return std::nullopt;
+    return found->second;
+}
+void HeliotisC4Device::invalidatePanelMetadata() const {}
+bool HeliotisC4Device::setPanelLightOutput(const bool desired, bool* actual, bool* actualKnown,
+                                           std::string* errorMessage, bool* selectorRestored) const
+{
+    ++fake::lightWrites;
+    if (selectorRestored) *selectorRestored = true;
+    if (fake::lightMode == fake::LightMode::Unknown) {
+        if (actualKnown) *actualKnown = false;
+        if (errorMessage) *errorMessage = "UserOutputValue could not be read in the fixture.";
+        return false;
+    }
+    const bool readback = fake::lightMode == fake::LightMode::Mismatch ? !desired : desired;
+    if (actual) *actual = readback;
+    if (actualKnown) *actualKnown = true;
+    if (fake::lightMode == fake::LightMode::Mismatch) {
+        if (errorMessage) *errorMessage = "The fixture light readback mismatched.";
+        return false;
+    }
+    if (fake::lightMode == fake::LightMode::WriteFail) {
+        if (errorMessage) *errorMessage = "The fixture light write failed.";
+        return false;
+    }
+    fake::lightState = desired;
+    return true;
+}
 bool HeliotisC4Device::isSoftwareTriggeredAcquisition() const { return fake::acquiring; }
 bool HeliotisC4Device::isSoftwareTriggerAvailable() const { return true; }
 bool HeliotisC4Device::startAcquisition(AcquisitionMode, FrameCallback callback, std::string*) {
@@ -172,6 +242,11 @@ public:
         cancelledPredicate = std::move(cancelled);
         return store("initialize", std::move(completion));
     }
+    bool initializeMotion(Completion completion) override
+    {
+        ++motionInitializations;
+        return store("stage-init-motion", std::move(completion));
+    }
 
     bool store(const char* name, Completion completion)
     {
@@ -183,6 +258,7 @@ public:
     bool busy = false;
     bool admit = true;
     int initializations = 0;
+    int motionInitializations = 0;
     std::function<bool()> cancelledPredicate;
     std::vector<heliotis::DeviceDescriptor> devices;
     std::optional<heliotis::DeviceDescriptor> connected;
@@ -235,6 +311,16 @@ int main(int argc, char** argv)
         feature("TriggerSoftware", heliotis::FeatureType::Command, "Execute"),
         feature("Opaque", heliotis::FeatureType::Unknown, "")};
 
+    {
+        heliotis::PanelFeatureInfo stageInit;
+        stageInit.type = heliotis::FeatureType::Command;
+        stageInit.access = heliotis::FeatureAccess::ReadWrite;
+        heliotis::PanelFeatureInfo stageInitialized;
+        stageInitialized.type = heliotis::FeatureType::Integer;
+        stageInitialized.access = heliotis::FeatureAccess::ReadOnly;
+        fake::panelFeatureInfoMap = {{"StageInit", stageInit}, {"StageInitialized", stageInitialized}};
+    }
+
     heliotis::HeliotisC4Device device(nullptr);
     {
         HeliotisC4SourceController controller(&device);
@@ -245,7 +331,7 @@ int main(int argc, char** argv)
         require(lifecycle && parameters, "The controller must declare both host capability interfaces.");
         require(moduleTools && execution, "The controller must declare its module tools and execution contract.");
         const auto tools = moduleTools->toolDescriptors();
-        require(tools.size() == 1 && tools.front().name == "heliotis-c4.init"
+        require(tools.size() == 3 && tools.front().name == "heliotis-c4.init"
                     && tools.front().effect == ToolEffect::Device
                     && tools.front().egress == ToolEgress::Metadata
                     && tools.front().presentation.actionId == "heliotis-c4.init"
@@ -254,6 +340,25 @@ int main(int argc, char** argv)
                     && tools.front().cancellable
                     && tools.front().inputSchema.value("properties").toObject().contains("confirmed"),
                 "The module must declare heliotis-c4.init as a cancellable device action with a confirm prompt.");
+        const auto stageTool = std::find_if(tools.cbegin(), tools.cend(), [](const ToolDescriptor& tool) {
+            return tool.name == "heliotis-c4.stage-init";
+        });
+        const auto lightToolFound = std::find_if(tools.cbegin(), tools.cend(), [](const ToolDescriptor& tool) {
+            return tool.name == "heliotis-c4.light";
+        });
+        require(stageTool != tools.cend() && !stageTool->cancellable
+                    && stageTool->presentation.actionId == "stage-init"
+                    && stageTool->presentation.iconId == "stage-init"
+                    && stageTool->presentation.group == "toolbar"
+                    && !stageTool->presentation.panelOmitted
+                    && stageTool->inputSchema.value("properties").toObject().contains("confirmed"),
+                "Stage Init must be a distinct non-cancellable toolbar action with a confirm prompt.");
+        require(lightToolFound != tools.cend() && !lightToolFound->cancellable
+                    && lightToolFound->presentation.actionId == "light"
+                    && lightToolFound->presentation.iconId == "light"
+                    && lightToolFound->presentation.group == "toolbar"
+                    && lightToolFound->inputSchema.value("required").toArray().contains(QJsonValue(QStringLiteral("on"))),
+                "Light must be a toolbar switch action keyed by its action id.");
 
         const auto unbound = controller.connectionCapabilities();
         require(!unbound.connect.available && !unbound.connect.reason.empty(),
@@ -305,7 +410,7 @@ int main(int argc, char** argv)
         require(toolResult && toolResult->error == Lifecycle::None && toolResult->state
                     && toolResult->state->connected && toolResult->state->targetId == secondTarget,
                 "Connect must complete with the new connection state.");
-        const QString connection = controller.connectionId();
+        QString connection = controller.connectionId();
         require(!connection.isEmpty() && !controller.externalBusy(), "A connection must mint a generation.");
         require(toolResult->state->connectionId == connection.toStdString(), "The state must carry the connection id.");
         require(tool("single", "stale").error == Lifecycle::Conflict,
@@ -596,6 +701,267 @@ int main(int argc, char** argv)
         fake::acquiring = false;
         fake::status(heliotis::HeliotisC4Device::Status::Acquisition, false);
         QCoreApplication::processEvents();
+
+        // Compact observations: one coalesced sample, stale suspension, light and stage tools.
+        {
+            heliotis::PanelObservationEntry temperature;
+            temperature.id = "temperature";
+            temperature.label = "Temperature (Mainboard)";
+            temperature.sourceFeature = "DeviceTemperature";
+            temperature.unit = "C";
+            temperature.kind = heliotis::PanelObservationKind::Float;
+            temperature.placement = heliotis::PanelObservationPlacement::Telemetry;
+            temperature.supported = true;
+            temperature.available = true;
+            temperature.value = 36.2;
+            heliotis::PanelObservationEntry light;
+            light.id = "light";
+            light.label = "Light";
+            light.sourceFeature = "UserOutputValue";
+            light.kind = heliotis::PanelObservationKind::Boolean;
+            light.tone = heliotis::PanelObservationTone::Neutral;
+            light.supported = true;
+            light.available = true;
+            light.value = false;
+            fake::panelObservation.entries = {temperature, light};
+            fake::panelFails = false;
+            fake::panelReads.store(0);
+
+            const auto lightDescriptor = [&] {
+                for (const auto& descriptor : moduleTools->toolDescriptors())
+                    if (descriptor.name == "heliotis-c4.light") return descriptor;
+                return ToolDescriptor{};
+            };
+            require(!lightDescriptor().available,
+                    "Light must stay unavailable before a fresh output observation.");
+
+            std::mutex observationMutex;
+            std::vector<DeviceObservationSnapshot> observations;
+            controller.subscribeObservations([&](DeviceObservationSnapshot snapshot) {
+                std::lock_guard<std::mutex> lock(observationMutex);
+                observations.push_back(std::move(snapshot));
+            });
+            const auto sawObservation = [&](const std::function<bool(const DeviceObservationSnapshot&)>& check) {
+                std::lock_guard<std::mutex> lock(observationMutex);
+                return std::any_of(observations.cbegin(), observations.cend(),
+                    [&](const DeviceObservationSnapshot& snapshot) { return check(snapshot); });
+            };
+            require(controller.refreshObservationsNow(), "A connected refresh must be admitted.");
+            require(waitFor([&] {
+                        return sawObservation([](const DeviceObservationSnapshot& snapshot) {
+                            return !snapshot.entries.empty()
+                                && snapshot.entries.front().available;
+                        });
+                    }),
+                    "A sample must publish its fresh entries to the listener.");
+            const auto cached = controller.observationSnapshot();
+            require(cached && cached->connectionId == connection.toStdString()
+                        && cached->entries.size() == 2 && cached->sequence >= 1,
+                    "The copied snapshot must carry the active connection and its sequence.");
+            require(lightDescriptor().available,
+                    "Light must become available after a fresh output observation.");
+
+            fake::panelDelayMs.store(250);
+            const int readsBefore = fake::panelReads.load();
+            require(controller.refreshObservationsNow(), "The first tick during a sample must be admitted.");
+            require(!controller.refreshObservationsNow(),
+                    "A second tick must coalesce while a sample is in flight.");
+            require(waitFor([&] { return fake::panelReads.load() == readsBefore + 1; }),
+                    "Coalesced ticks must produce exactly one device sample.");
+            fake::panelDelayMs.store(0);
+
+            fake::acquiring = true;
+            fake::status(heliotis::HeliotisC4Device::Status::Acquisition, true);
+            require(!controller.refreshObservationsNow(),
+                    "Sampling must be suppressed while acquisition is armed.");
+            require(waitFor([&] {
+                        return sawObservation([](const DeviceObservationSnapshot& snapshot) {
+                            return !snapshot.entries.empty()
+                                && snapshot.entries.front().quality == DeviceObservationQuality::Stale;
+                        });
+                    }),
+                    "Suspended sampling must mark cached entries stale, not fresh.");
+            fake::acquiring = false;
+            fake::status(heliotis::HeliotisC4Device::Status::Acquisition, false);
+            QCoreApplication::processEvents();
+            std::size_t resumeMarker = 0;
+            {
+                std::lock_guard<std::mutex> lock(observationMutex);
+                resumeMarker = observations.size();
+            }
+            require(controller.refreshObservationsNow(), "Sampling must resume after disarm.");
+            require(waitFor([&] {
+                        std::lock_guard<std::mutex> lock(observationMutex);
+                        return observations.size() > resumeMarker && !observations.back().entries.empty()
+                            && observations.back().entries.front().quality == DeviceObservationQuality::Fresh;
+                    }),
+                    "Sampling must publish fresh entries again after disarm.");
+
+            // Light tool: confirmed readback, unknown refusal, and connection fencing.
+            std::optional<ApiResult<QJsonValue>> lightResult;
+            const auto invokeLight = [&](const QString& callId, const QString& connectionId, const bool on) {
+                lightResult.reset();
+                return execution->requestToolWithProgress(callId, QStringLiteral("heliotis-c4.light"), 1,
+                    QJsonObject{{QStringLiteral("connectionId"), connectionId},
+                                {QStringLiteral("on"), on}},
+                    {}, [&lightResult](ApiResult<QJsonValue> result) { lightResult = std::move(result); });
+            };
+            fake::lightMode = fake::LightMode::None;
+            const int writesBefore = fake::lightWrites.load();
+            require(invokeLight(QStringLiteral("light-on"), connection, true).succeeded()
+                        && waitFor([&] { return lightResult.has_value(); })
+                        && lightResult->succeeded()
+                        && lightResult->value().toObject().value("on").toBool()
+                        && fake::lightWrites.load() == writesBefore + 1 && fake::lightState,
+                    "A light call must complete with its confirmed readback.");
+            require(!invokeLight(QStringLiteral("light-stale"), QStringLiteral("previous"), true).succeeded()
+                        && fake::lightWrites.load() == writesBefore + 1,
+                    "A light call for a superseded connection must be refused before any write.");
+            fake::lightMode = fake::LightMode::Unknown;
+            require(invokeLight(QStringLiteral("light-unknown"), connection, false).succeeded()
+                        && waitFor([&] { return lightResult.has_value(); })
+                        && !lightResult->succeeded()
+                        && lightResult->error()->details.value("effect") == QLatin1String("unknown")
+                        && lightResult->error()->details.value("on").isUndefined(),
+                    "An unreadable light output must fail as unknown without a false state.");
+            fake::lightMode = fake::LightMode::None;
+
+            // Stage Init: typed confirm without effect, then the shared session path.
+            std::optional<ApiResult<QJsonValue>> stageResult;
+            int stageProgress = 0;
+            bool stageProgressCancellable = true;
+            const auto invokeStage = [&](const QString& callId, const QString& connectionId,
+                                         const bool confirmed) {
+                stageResult.reset();
+                QJsonObject arguments{{QStringLiteral("connectionId"), connectionId}};
+                if (confirmed) arguments.insert(QStringLiteral("confirmed"), true);
+                return execution->requestToolWithProgress(callId,
+                    QStringLiteral("heliotis-c4.stage-init"), 1, arguments,
+                    [&](const ApiProgress& report) {
+                        ++stageProgress;
+                        stageProgressCancellable = report.cancellable;
+                    },
+                    [&stageResult](ApiResult<QJsonValue> result) { stageResult = std::move(result); });
+            };
+            require(invokeStage(QStringLiteral("stage-confirm"), connection, false).succeeded()
+                        && stageResult && !stageResult->succeeded()
+                        && stageResult->error()->code == ApiErrorCode::ArgumentRequired
+                        && backend.motionInitializations == 0,
+                    "Stage Init without confirmation must prompt without any side effect.");
+            require(!invokeStage(QStringLiteral("stage-stale"), QStringLiteral("previous"), true).succeeded()
+                        && backend.motionInitializations == 0,
+                    "Stage Init for a superseded connection must be refused before the prompt path runs.");
+            stageProgress = 0;
+            require(invokeStage(QStringLiteral("stage-ok"), connection, true).succeeded()
+                        && backend.motionInitializations == 1 && backend.last == "stage-init-motion"
+                        && stageProgress == 1 && !stageProgressCancellable && !stageResult,
+                    "A confirmed Stage Init must use the motion-only session path with honest progress.");
+            const auto stageCancel = execution->cancelTool(QStringLiteral("stage-ok"));
+            require(!stageCancel.succeeded()
+                        && stageCancel.error()->code == ApiErrorCode::Unsupported,
+                    "Stage Init must not advertise cancellation it cannot honor.");
+            backend.pending({});
+            require(stageResult && stageResult->succeeded()
+                        && stageResult->value().toObject().value("initialized").toBool(),
+                    "A completed Stage Init must report its terminal result.");
+            require(invokeStage(QStringLiteral("stage-fail"), connection, true).succeeded(),
+                    "A repeated Stage Init after success must be admitted.");
+            backend.pending(QStringLiteral("The fixture motion failed."));
+            require(stageResult && !stageResult->succeeded()
+                        && stageResult->error()->details.value("effect") == QLatin1String("unknown"),
+                    "A Stage Init failure must complete with an explicit unknown effect.");
+            fake::acquiring = true;
+            fake::status(heliotis::HeliotisC4Device::Status::Acquisition, true);
+            require(!invokeStage(QStringLiteral("stage-armed"), connection, true).succeeded(),
+                    "Stage Init must be refused while acquisition is armed.");
+            require(!invokeLight(QStringLiteral("light-armed"), connection, true).succeeded(),
+                    "Light must be refused while acquisition is armed.");
+            fake::acquiring = false;
+            fake::status(heliotis::HeliotisC4Device::Status::Acquisition, false);
+            QCoreApplication::processEvents();
+
+            // Stage capability comes from live metadata, not mere connection state.
+            {
+                const auto stageDescriptor = [&] {
+                    for (const auto& descriptor : moduleTools->toolDescriptors())
+                        if (descriptor.name == "heliotis-c4.stage-init") return descriptor;
+                    return ToolDescriptor{};
+                };
+                require(stageDescriptor().available,
+                        "A writable StageInit command with readable completion must enable Stage Init.");
+                fake::panelFeatureInfoMap.erase("StageInit");
+                require(!stageDescriptor().available,
+                        "A missing StageInit command must disable Stage Init while connected.");
+                require(!invokeStage(QStringLiteral("stage-missing"), connection, true).succeeded()
+                            && !stageResult,
+                        "Stage Init without the command must be refused before any prompt or backend call.");
+                heliotis::PanelFeatureInfo stageInit;
+                stageInit.type = heliotis::FeatureType::Command;
+                stageInit.access = heliotis::FeatureAccess::ReadOnly;
+                fake::panelFeatureInfoMap["StageInit"] = stageInit;
+                require(!stageDescriptor().available,
+                        "A read-only StageInit access mode must disable Stage Init.");
+                stageInit.access = heliotis::FeatureAccess::ReadWrite;
+                fake::panelFeatureInfoMap["StageInit"] = stageInit;
+                require(stageDescriptor().available,
+                        "Restoring the writable access mode must re-enable Stage Init.");
+            }
+
+            // A sample admitted before arming must not publish fresh values over stale.
+            fake::panelDelayMs.store(300);
+            const int armReads = fake::panelReads.load();
+            require(controller.refreshObservationsNow(), "The pre-arm sample must be admitted.");
+            QThread::msleep(50);
+            fake::acquiring = true;
+            fake::status(heliotis::HeliotisC4Device::Status::Acquisition, true);
+            require(waitFor([&] { return fake::panelReads.load() == armReads + 1; }),
+                    "The pre-arm sample must reach the device exactly once.");
+            require(waitFor([&] {
+                        const auto snapshotNow = controller.observationSnapshot();
+                        return snapshotNow && !snapshotNow->entries.empty()
+                            && snapshotNow->entries.front().quality == DeviceObservationQuality::Stale;
+                    }),
+                    "A sample finished after arming must be fenced to stale, never fresh.");
+            fake::acquiring = false;
+            fake::status(heliotis::HeliotisC4Device::Status::Acquisition, false);
+            QCoreApplication::processEvents();
+            fake::panelDelayMs.store(0);
+            std::size_t armResumeMarker = 0;
+            {
+                std::lock_guard<std::mutex> lock(observationMutex);
+                armResumeMarker = observations.size();
+            }
+            require(controller.refreshObservationsNow(), "Sampling must resume after the arm fence.");
+            require(waitFor([&] {
+                        std::lock_guard<std::mutex> lock(observationMutex);
+                        return observations.size() > armResumeMarker
+                            && !observations.back().entries.empty()
+                            && observations.back().entries.front().quality == DeviceObservationQuality::Fresh;
+                    }),
+                    "A post-disarm sample must publish fresh values again.");
+
+            // A late sample for a superseded connection must never publish.
+            fake::panelDelayMs.store(300);
+            const int lateReads = fake::panelReads.load();
+            require(controller.refreshObservationsNow(), "The delayed sample must be admitted.");
+            QThread::msleep(50);
+            fake::opened = false;
+            fake::status(heliotis::HeliotisC4Device::Status::Connection, false);
+            fake::opened = true;
+            fake::status(heliotis::HeliotisC4Device::Status::Connection, true);
+            const QString newConnection = controller.connectionId();
+            require(waitFor([&] { return fake::panelReads.load() == lateReads + 1; }),
+                    "The delayed sample must reach the device exactly once.");
+            QCoreApplication::processEvents();
+            const auto afterLate = controller.observationSnapshot();
+            require(afterLate && afterLate->connectionId != connection.toStdString()
+                        && afterLate->entries.empty(),
+                    "A late sample for the old connection must not publish over the new one.");
+            fake::panelDelayMs.store(0);
+            controller.subscribeObservations({});
+            // Restore the minted connection generation for the disconnect section below.
+            connection = newConnection;
+        }
 
         require(parameters->requestParameterChanges(connection.toStdString(), "watch-terminal", collect)
                     .error == Error::None && waitFor([&] {

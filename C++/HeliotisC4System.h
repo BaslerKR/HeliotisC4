@@ -7,6 +7,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -112,6 +113,43 @@ public:
      *       all capture, processing, illumination, and user-set values are preserved.
      */
     [[nodiscard]] bool initializeMotion(std::string* errorMessage = nullptr);
+    /**
+     * Reads one targeted panel observation on the serialized SDK channel.
+     *
+     * @param output Destination sample; unsupported features are omitted.
+     * @param errorMessage Optional refusal detail. False means the device was
+     *        not idle (arming, armed, initializing, closing or reconnect
+     *        required) or metadata could not be loaded; per-feature read
+     *        failures stay inside the sample as unavailable entries.
+     * @note Selector moves are restored on every exit; a failed restore marks
+     *       the sample invalid. No feature access happens between SDK start
+     *       and a software trigger because a non-idle device refuses first.
+     */
+    [[nodiscard]] bool readPanelObservation(PanelObservation* output,
+                                            std::string* errorMessage = nullptr) const;
+    /**
+     * Writes the light output inside one validated route transaction.
+     *
+     * @param desired Requested output state; brightness and routing are preserved.
+     * @param actual Readback whenever it could be read.
+     * @param actualKnown Whether `actual` holds a readback.
+     * @param errorMessage Optional refusal detail.
+     * @param selectorRestored False when a moved selector could not be verified restored.
+     * @note Refuses without writing when the route is incompatible or the
+     *       actual output cannot be read, and restores UserOutputSelector.
+     */
+    [[nodiscard]] bool setPanelLightOutput(bool desired, bool* actual, bool* actualKnown,
+                                           std::string* errorMessage = nullptr,
+                                           bool* selectorRestored = nullptr) const;
+    /**
+     * @brief Copies one cached panel feature metadata record when loaded.
+     * @note Cheap and lock-only: the cache reloads on the next panel sample
+     *       after any successful feature write or command invalidates it, so
+     *       access modes are never pinned for a whole connection.
+     */
+    [[nodiscard]] std::optional<PanelFeatureInfo> panelFeatureInfo(const std::string& name) const;
+    /** @brief Drops the panel metadata cache; the next sample reloads it under lock. */
+    void invalidatePanelMetadata() const;
     [[nodiscard]] HeliotisC4::FeatureList readFeatures(std::string* errorMessage = nullptr) const;
     [[nodiscard]] bool writeFeature(
         const std::string& name,
@@ -238,6 +276,10 @@ private:
         bool restoreAcquisitionMode,
         FrameCallback frameCallback);
     void finishAcquisition();
+    /** @brief Panel idle refusal reason (empty when idle); caller holds `_stateMutex`. */
+    [[nodiscard]] std::string panelIdleErrorLocked() const;
+    /** @brief Loads the mapped panel metadata once per connection. Caller holds both locks. */
+    bool ensurePanelMetadataLocked(std::string* errorMessage) const;
     void setAcquisitionError(std::string message);
     void dispatchStatus(Status status, bool active);
     void dispatchConnectionStatus(bool connected);
@@ -284,6 +326,9 @@ private:
     std::uint64_t _activeAcquisitionId = 0;
     std::uint64_t _nextAcquisitionId = 1;
     std::uint64_t _nextFrameSequence = 1;
+    /** @brief Mapped panel metadata cache for this connection; cleared on open/close. */
+    mutable std::map<std::string, PanelFeatureInfo> _panelMetadata;
+    mutable bool _panelMetadataLoaded = false;
 };
 
 } // namespace heliotis

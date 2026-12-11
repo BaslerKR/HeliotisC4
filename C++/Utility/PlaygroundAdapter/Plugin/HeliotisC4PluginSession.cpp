@@ -40,10 +40,20 @@ HeliotisC4PluginSession::HeliotisC4PluginSession(
     QObject::connect(&_diagnosticsTimer, &QTimer::timeout, this,
         &HeliotisC4PluginSession::sampleDiagnostics);
     _diagnosticsTimer.start();
+    // One bounded observation tick per connection. The controller coalesces
+    // ticks, suppresses sampling during explicit work or acquisition (marking
+    // cached data stale), and fences commits to the active connection.
+    _observationTimer.setInterval(1000);
+    QObject::connect(&_observationTimer, &QTimer::timeout, this, [this] {
+        if (_controller) _controller->refreshObservationsNow();
+    });
+    // Scheduling starts only after a successful connection (see connectDevice)
+    // and stops when a disconnect begins (see requestDisconnect).
 }
 
 HeliotisC4PluginSession::~HeliotisC4PluginSession()
 {
+    _observationTimer.stop();
     // Pending tool calls fail before the watchers they wait on are dropped.
     if (_controller) _controller->setControlBackend(nullptr);
     if (_device) _device->requestCancelInitialization();
@@ -51,6 +61,7 @@ HeliotisC4PluginSession::~HeliotisC4PluginSession()
     if (_connectionWatcher) _connectionWatcher->waitForFinished();
     if (_disconnectionWatcher) _disconnectionWatcher->waitForFinished();
     if (_initializationWatcher) _initializationWatcher->waitForFinished();
+    if (_stageInitWatcher) _stageInitWatcher->waitForFinished();
     if (_featureWatcher) _featureWatcher->waitForFinished();
     if (_featureReadWatcher) _featureReadWatcher->waitForFinished();
     if (_armWatcher) _armWatcher->waitForFinished();
@@ -63,7 +74,17 @@ void HeliotisC4PluginSession::connectController()
     if (!_controller) return;
     QObject::connect(_controller.get(), &HeliotisC4SourceController::acquisitionStateChanged, this,
         [this](const bool acquiring, const bool, const bool) {
+            if (acquiring) {
+                // Sampling is suspended for the whole armed interval; cached
+                // values become explicitly stale instead of looking current.
+                if (_controller) _controller->markObservationsStale();
+                return;
+            }
             if (!acquiring) finishCompletion(_acquisitionEndCompletion, {});
+            if (!acquiring && !_disconnectPending && _device && _device->isOpened()
+                && !_device->requiresReconnect() && _controller) {
+                _controller->refreshObservationsNow();
+            }
             if (!acquiring && _disconnectPending) {
                 completeDisconnect();
                 return;
@@ -160,7 +181,8 @@ bool HeliotisC4PluginSession::sdkOperationPending() const
 bool HeliotisC4PluginSession::controlBusy() const
 {
     return _discoveryWatcher || _connectionWatcher || _disconnectionWatcher || _initializationWatcher
-        || _featureWatcher || _featureReadWatcher || _armWatcher || _disconnectPending;
+        || _stageInitWatcher || _featureWatcher || _featureReadWatcher || _armWatcher
+        || _disconnectPending;
 }
 
 std::vector<heliotis::DeviceDescriptor> HeliotisC4PluginSession::targets() const
@@ -205,6 +227,11 @@ bool HeliotisC4PluginSession::stop(Completion completion)
 bool HeliotisC4PluginSession::initialize(Completion completion, std::function<bool()> cancelled)
 {
     return initializeH8ReferenceProfile(std::move(completion), std::move(cancelled));
+}
+
+bool HeliotisC4PluginSession::initializeMotion(Completion completion)
+{
+    return initializeStageMotion(std::move(completion));
 }
 
 void HeliotisC4PluginSession::requestAcquisitionStop()
@@ -304,11 +331,13 @@ bool HeliotisC4PluginSession::connectDevice(const int index, Completion completi
                 _title = QStringLiteral("Heliotis C4 - %1").arg(deviceName);
                 if (_titleChanged) _titleChanged(_title);
             }
+            _observationTimer.start();
             refreshFeatureTree([this](const bool featuresRefreshed) {
                 qInfo().noquote() << "[Heliotis C4] Device connection completed."
                                   << "The existing device configuration was preserved;"
                                   << "Init remains the explicit default-profile and StageInit action."
                                   << "featureRefresh=" << featuresRefreshed;
+                if (_controller) _controller->refreshObservationsNow();
                 // The connection stands even when the follow-up feature read fails.
                 finishCompletion(_connectCompletion, {});
             });
@@ -339,6 +368,7 @@ bool HeliotisC4PluginSession::connectDevice(const int index, Completion completi
 
 bool HeliotisC4PluginSession::requestDisconnect(Completion completion)
 {
+    _observationTimer.stop();
     if (!_device || sdkOperationPending()) return false;
     _disconnectCompletion = std::move(completion);
     if (_controller && _controller->isGrabbing()) {
@@ -364,6 +394,7 @@ void HeliotisC4PluginSession::completeDisconnect()
             const HeliotisDisconnectionResult result = watcher->result();
             _disconnectionWatcher.reset();
             _disconnectPending = false;
+            _observationTimer.stop();
             _connectedTarget.reset();
             _reconnectRequired = false;
             qInfo().noquote() << "[Heliotis C4] Asynchronous device disconnect completed:"
@@ -478,6 +509,7 @@ bool HeliotisC4PluginSession::initializeH8ReferenceProfile(Completion completion
                                       << "featureRefresh=" << featuresRefreshed
                                       << "elapsedMs=" << result.elapsedMs;
                 }
+                if (_controller) _controller->refreshObservationsNow();
                 if (completion) completion(result.initialized ? QString{} : result.error);
             });
         });
@@ -502,6 +534,62 @@ bool HeliotisC4PluginSession::initializeH8ReferenceProfile(Completion completion
             initialized,
             QString::fromStdString(error.empty() && !initialized
                 ? std::string("Heliotis H8 default-profile initialization failed; capture controls remain available.")
+                : error),
+            static_cast<qint64>(elapsed.count()),
+        };
+    }));
+    return true;
+}
+
+bool HeliotisC4PluginSession::initializeStageMotion(Completion completion)
+{
+    if (!_device || !_device->isOpened()
+        || (_controller && _controller->isGrabbing()) || sdkOperationPending()) {
+        qWarning().noquote() << "[Heliotis C4] Motion-only stage initialization ignored because the device is unavailable, active, or busy.";
+        return false;
+    }
+
+    qInfo().noquote() << "[Heliotis C4] Explicit motion-only stage initialization requested."
+                      << "No capture profile, trigger, illumination or processing value is written;"
+                      << "the stage may move.";
+    _stageInitWatcher = std::make_unique<QFutureWatcher<HeliotisInitializationResult>>();
+    auto* watcher = _stageInitWatcher.get();
+    QObject::connect(watcher, &QFutureWatcher<HeliotisInitializationResult>::finished, this,
+        [this, watcher, completion = std::move(completion)]() mutable {
+            if (!_stageInitWatcher || _stageInitWatcher.get() != watcher) return;
+            const HeliotisInitializationResult result = watcher->result();
+            _stageInitWatcher.reset();
+
+            refreshFeatureTree([this, result, completion = std::move(completion)](const bool featuresRefreshed) mutable {
+                if (!result.initialized) {
+                    qWarning().noquote() << "[Heliotis C4] Motion-only stage initialization failed; connection and capture controls are preserved:"
+                                         << result.error << "elapsedMs=" << result.elapsedMs;
+                } else {
+                    qInfo().noquote() << "[Heliotis C4] Motion-only stage initialization completed."
+                                      << "featureRefresh=" << featuresRefreshed
+                                      << "elapsedMs=" << result.elapsedMs;
+                }
+                if (_controller) _controller->refreshObservationsNow();
+                if (completion) completion(result.initialized ? QString{} : result.error);
+            });
+        });
+    watcher->setFuture(QtConcurrent::run([device = _device.get()] {
+        const auto started = std::chrono::steady_clock::now();
+        std::string error;
+        bool initialized = false;
+        try {
+            initialized = device && device->initializeMotion(&error);
+        } catch (const std::exception& exception) {
+            error = exception.what();
+        } catch (...) {
+            error = "An unknown exception occurred while initializing Heliotis stage motion.";
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started);
+        return HeliotisInitializationResult{
+            initialized,
+            QString::fromStdString(error.empty() && !initialized
+                ? std::string("Heliotis motion-only stage initialization failed; capture controls remain available.")
                 : error),
             static_cast<qint64>(elapsed.count()),
         };
@@ -571,7 +659,7 @@ bool HeliotisC4PluginSession::runFeatureOperation(
 void HeliotisC4PluginSession::refreshFeatureTree(std::function<void(bool)> completion)
 {
     if (!_device || !_device->isOpened() || _discoveryWatcher
-        || _connectionWatcher || _disconnectionWatcher || _initializationWatcher
+        || _connectionWatcher || _disconnectionWatcher || _initializationWatcher || _stageInitWatcher
         || _featureWatcher || _disconnectPending || _device->requiresReconnect()
         || (_controller && _controller->parameterWorkActive())) {
         qWarning().noquote() << "[Heliotis C4] Feature refresh skipped because the device is unavailable or busy.";

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add the motion-only `heliotis-c4.stage-init` toolbar action (explicit confirm, no profile reset, not cancellable) beside the unchanged full-profile `heliotis-c4.init`, and the `heliotis-c4.light` switch action that flips `UserOutputValue` only inside a validated `LightController0`/`UserOutput0` route transaction with readback. Requires Core with `IDeviceObservationControl/1.0` for the panel switch state.
+- Publish one bounded 1 s compact observation (stage state, position, currently selected `DeviceTemperature` sensor, selector statuses and light) through `IDeviceObservationControl/1.0`, serialized on the existing device locks, suspended and marked stale while acquisition or explicit work runs, and cleared on disconnect. Units come only from live feature descriptions; unsupported sensors/features are hidden. Physical H8 acceptance of the new panel state is still pending.
 - Implement `IDeviceRuntime::requestDeviceTargets` from the retained device discovery, so reading the device catalog no longer creates a C4 device handle. Requires Core with the session-free catalog read in `IDeviceRuntime/8.0`.
 
 - Discover and load the C4Utility runtime on Linux x64 (`c4hdl/linux64-x64`, `libC4HdlC.so` and the `gcc48` GenICam libraries), including plugin runtime staging and `PLAYGROUND_PLUGIN_MODULE_LINUX`, while keeping the Windows package layout unchanged.

@@ -177,6 +177,64 @@ struct FeatureDescriptor {
     std::optional<double> floatIncrement;
 };
 
+/** @brief Typed kind of one compact panel observation entry. */
+enum class PanelObservationKind {
+    Integer,
+    Float,
+    Boolean,
+    String
+};
+
+/** @brief Neutral emphasis assigned from the entry semantics. */
+enum class PanelObservationTone {
+    Neutral,
+    Positive,
+    Active,
+    Attention
+};
+
+/** @brief Panel row of one observation entry. */
+enum class PanelObservationPlacement {
+    Telemetry,
+    Indicator,
+    ActionState
+};
+
+/** @brief Cached SDK metadata of one mapped feature, without its live value. */
+struct PanelFeatureInfo {
+    FeatureType type = FeatureType::Unknown;
+    FeatureAccess access = FeatureAccess::Unknown;
+    std::vector<std::string> enumEntries;
+    std::string description;
+};
+
+/**
+ * @brief One targeted panel observation.
+ * @note `available` is true exactly when `value` was read in this sample; an
+ *       unavailable entry carries the reason and no value so unknown is never
+ *       rendered as OFF. Unsupported features are omitted by the producer.
+ */
+struct PanelObservationEntry {
+    std::string id;
+    std::string label;
+    std::string sourceFeature;
+    std::string unit;
+    std::string icon;
+    PanelObservationKind kind = PanelObservationKind::String;
+    PanelObservationTone tone = PanelObservationTone::Neutral;
+    PanelObservationPlacement placement = PanelObservationPlacement::Indicator;
+    bool supported = false;
+    bool available = false;
+    std::optional<std::variant<std::int64_t, double, bool, std::string>> value;
+    std::string unavailableReason;
+};
+
+/** @brief One targeted sample plus whether a selector restore failed during it. */
+struct PanelObservation {
+    std::vector<PanelObservationEntry> entries;
+    bool selectorRestoreFailed = false;
+};
+
 class HeliotisC4 {
 public:
     using FeatureList = std::vector<FeatureDescriptor>;

@@ -128,6 +128,7 @@ private:
     bool arm(bool continuous, Completion completion) override;
     bool stop(Completion completion) override;
     bool initialize(Completion completion, std::function<bool()> cancelled = {}) override;
+    bool initializeMotion(Completion completion) override;
 
     /** Requests a non-blocking stop that the acquisition state signal completes. */
     void requestAcquisitionStop();
@@ -171,6 +172,14 @@ private:
      */
     bool initializeH8ReferenceProfile(Completion completion = {}, std::function<bool()> cancelled = {});
     /**
+     * Runs motion-only StageInit off the session thread.
+     *
+     * @note The stage-init tool's sole entry. It refreshes the feature tree and
+     *       the compact observations before completing, and never applies the
+     *       reference profile or any trigger/illumination value.
+     */
+    bool initializeStageMotion(Completion completion = {});
+    /**
      * Runs one serialized feature mutation away from the session thread.
      *
      * @param operation Device mutation to execute.
@@ -201,6 +210,7 @@ private:
     std::unique_ptr<QFutureWatcher<HeliotisConnectionResult>> _connectionWatcher;
     std::unique_ptr<QFutureWatcher<HeliotisDisconnectionResult>> _disconnectionWatcher;
     std::unique_ptr<QFutureWatcher<HeliotisInitializationResult>> _initializationWatcher;
+    std::unique_ptr<QFutureWatcher<HeliotisInitializationResult>> _stageInitWatcher;
     std::unique_ptr<QFutureWatcher<HeliotisFeatureOperationResult>> _featureWatcher;
     std::unique_ptr<QFutureWatcher<HeliotisFeatureReadResult>> _featureReadWatcher;
     std::unique_ptr<QFutureWatcher<HeliotisAcquisitionArmResult>> _armWatcher;
@@ -211,6 +221,8 @@ private:
 
     // Session-owned diagnostics sampling, formerly driven by the widget's timer.
     QTimer _diagnosticsTimer;
+    /** @brief One bounded 1 s observation tick per session; coalesced in the controller. */
+    QTimer _observationTimer;
     QElapsedTimer _diagnosticClock;
     quint64 _diagnosticDelivered = 0;
     qint64 _diagnosticSampleMs = 0;

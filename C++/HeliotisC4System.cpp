@@ -1,5 +1,6 @@
 #include "HeliotisC4System.h"
 #include "Internal/HeliotisAcquisitionPolicy.h"
+#include "Internal/HeliotisPanelAccess.h"
 #include "Internal/HeliotisPartFit.h"
 #include "Internal/C4UtilitySdkRuntime.h"
 
@@ -458,6 +459,38 @@ std::string readDeviceInteger(const C4_DEVICE device, const char* name)
     return result == C4HDL_ERR_SUCCESS
         ? std::to_string(value)
         : "<unavailable: " + operationError("C4Dev_readInteger", result) + ">";
+}
+
+/** @brief Adapts the live device handle to the panel access operations. */
+internal::PanelSdkOps makePanelOps(
+    const C4_DEVICE device, const std::map<std::string, PanelFeatureInfo>* metadata)
+{
+    internal::PanelSdkOps ops;
+    ops.readInteger = [device](const std::string& name, std::int64_t* value, std::string* errorMessage) {
+        return check(C4Dev_readInteger(device, name.c_str(), value), errorMessage);
+    };
+    ops.readFloat = [device](const std::string& name, double* value, std::string* errorMessage) {
+        return check(C4Dev_readFloat(device, name.c_str(), value), errorMessage);
+    };
+    ops.readEnumeration = [device](const std::string& name, std::string* value, std::string* errorMessage) {
+        return readDeviceEnumerationValue(device, name.c_str(), value, errorMessage);
+    };
+    ops.writeInteger = [device](const std::string& name, const std::int64_t value, std::string* errorMessage) {
+        return check(C4Dev_writeInteger(device, name.c_str(), value), errorMessage);
+    };
+    ops.writeEnumeration = [device](const std::string& name, const std::string& value,
+                                    std::string* errorMessage) {
+        return check(C4Dev_writeEnumeration(device, name.c_str(), value.c_str()), errorMessage);
+    };
+    ops.metadata = [metadata](std::map<std::string, PanelFeatureInfo>* output, std::string* errorMessage) {
+        if (!metadata) {
+            if (errorMessage) *errorMessage = "Panel feature metadata is unavailable.";
+            return false;
+        }
+        *output = *metadata;
+        return true;
+    };
+    return ops;
 }
 
 /** Reads immutable device identity fields so hardware and firmware changes are visible. */
@@ -1275,6 +1308,8 @@ bool HeliotisC4Device::open(const DeviceDescriptor& descriptor, std::string* err
         _interface = interfaceHandle;
         _device = deviceHandle;
         _connectedDeviceName = descriptor.deviceName;
+        _panelMetadata.clear();
+        _panelMetadataLoaded = false;
         _requiresReconnect = false;
         _lastAcquisitionError.clear();
     }
@@ -1342,6 +1377,8 @@ void HeliotisC4Device::close()
         _interface = nullptr;
         _device = nullptr;
         _connectedDeviceName.clear();
+        _panelMetadata.clear();
+        _panelMetadataLoaded = false;
         _softwareTriggeredAcquisition = false;
         _softwareTriggerAvailable = false;
         _requiresReconnect = false;
@@ -1938,6 +1975,152 @@ bool HeliotisC4Device::initializeMotion(std::string* errorMessage)
     return initializedSuccessfully;
 }
 
+std::string HeliotisC4Device::panelIdleErrorLocked() const
+{
+    if (!_device) return "Heliotis C4 device is not connected.";
+    if (_closing) return "Heliotis C4 device shutdown is in progress.";
+    if (_requiresReconnect)
+        return "The previous acquisition did not stop cleanly. Disconnect and reconnect before panel observation.";
+    if (_initializing) return "Panel observation is unavailable while H8 initialization is running.";
+    if (_acquiring || _acquisitionWorkerInstalling)
+        return "Panel observation is unavailable while Heliotis acquisition is arming or armed.";
+    return {};
+}
+
+bool HeliotisC4Device::ensurePanelMetadataLocked(std::string* errorMessage) const
+{
+    if (_panelMetadataLoaded) return true;
+    static constexpr std::array<const char*, 15> mappedNames{{
+        "StageInitialized", "StageInMotion", "Position",
+        "DeviceTemperature", "DeviceTemperatureSelector",
+        "LightControllerSelector", "LightControllerSource", "LightBrightness",
+        "UserOutputSelector", "UserOutputValue",
+        "AcquisitionStatusSelector", "AcquisitionStatus", "RecordingActive",
+        "TransferStatusSelector", "TransferStatus",
+    }};
+    C4_FEATUREINFO* featureList = nullptr;
+    if (!check(C4Dev_getFeatureList(_device, &featureList), errorMessage)) return false;
+    if (!featureList) {
+        if (errorMessage) *errorMessage = "C4Utility returned an empty feature list.";
+        return false;
+    }
+    std::map<std::string, PanelFeatureInfo> loaded;
+    constexpr std::size_t maximumFeatureCount = 4096;
+    for (std::size_t index = 0; index < maximumFeatureCount && featureList[index] != nullptr; ++index) {
+        const C4_FEATUREINFO feature = featureList[index];
+        std::string metadataError;
+        const std::string name = readSdkString(
+            [feature](char* buffer, std::size_t* size) { return C4Ftr_getName(feature, buffer, size); },
+            &metadataError);
+        if (!metadataError.empty()
+            || std::none_of(mappedNames.begin(), mappedNames.end(),
+                            [&name](const char* mapped) { return name == mapped; })) {
+            continue;
+        }
+        PanelFeatureInfo info;
+        info.description = readSdkString(
+            [feature](char* buffer, std::size_t* size) { return C4Ftr_getDescription(feature, buffer, size); },
+            &metadataError);
+        Type_e sdkType = C4FTR_TYPE_UNKNOWN;
+        AccessMode_e sdkAccess = C4FTR_ACCESSMODE_UNKNOWN;
+        C4Ftr_getType(feature, &sdkType);
+        C4Ftr_getAccessMode(feature, &sdkAccess);
+        info.type = featureType(sdkType);
+        info.access = featureAccess(sdkAccess);
+        if (info.type == FeatureType::Enumeration) {
+            info.enumEntries = splitEnumEntries(readSdkString(
+                [feature](char* buffer, std::size_t* size) {
+                    return C4Ftr_getEnumEntryList(feature, buffer, size);
+                },
+                &metadataError));
+        }
+        loaded.emplace(name, std::move(info));
+    }
+    C4Ftr_release(featureList);
+    _panelMetadata = std::move(loaded);
+    _panelMetadataLoaded = true;
+    logInfo("Loaded panel metadata for " + std::to_string(_panelMetadata.size())
+        + " mapped feature(s).");
+    return true;
+}
+
+bool HeliotisC4Device::readPanelObservation(PanelObservation* output, std::string* errorMessage) const
+{
+    if (!output) {
+        if (errorMessage) *errorMessage = "A panel observation destination is required.";
+        return false;
+    }
+    {
+        // Refuse an armed device without waiting for the SDK lock the receive
+        // wait may hold; the predicate is rechecked under both locks below.
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        const std::string reason = panelIdleErrorLocked();
+        if (!reason.empty()) {
+            if (errorMessage) *errorMessage = reason;
+            return false;
+        }
+    }
+    std::scoped_lock lock(_stateMutex, _sdkMutex);
+    const std::string reason = panelIdleErrorLocked();
+    if (!reason.empty()) {
+        if (errorMessage) *errorMessage = reason;
+        return false;
+    }
+    if (!ensurePanelMetadataLocked(errorMessage)) return false;
+    const internal::HeliotisPanelAccess access(makePanelOps(_device, &_panelMetadata));
+    const bool sampled = access.readObservation(output, errorMessage);
+    if (output->selectorRestoreFailed) {
+        logWarning("Panel observation selector restore failed; the sample is invalid.");
+    }
+    return sampled;
+}
+
+std::optional<PanelFeatureInfo> HeliotisC4Device::panelFeatureInfo(const std::string& name) const
+{
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (!_panelMetadataLoaded) return std::nullopt;
+    const auto found = _panelMetadata.find(name);
+    if (found == _panelMetadata.end()) return std::nullopt;
+    return found->second;
+}
+
+void HeliotisC4Device::invalidatePanelMetadata() const
+{
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    _panelMetadata.clear();
+    _panelMetadataLoaded = false;
+}
+
+bool HeliotisC4Device::setPanelLightOutput(const bool desired, bool* actual, bool* actualKnown,
+                                           std::string* errorMessage, bool* selectorRestored) const
+{
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        const std::string reason = panelIdleErrorLocked();
+        if (!reason.empty()) {
+            if (errorMessage) *errorMessage = reason;
+            return false;
+        }
+    }
+    std::scoped_lock lock(_stateMutex, _sdkMutex);
+    const std::string reason = panelIdleErrorLocked();
+    if (!reason.empty()) {
+        if (errorMessage) *errorMessage = reason;
+        return false;
+    }
+    if (!ensurePanelMetadataLocked(errorMessage)) return false;
+    const internal::HeliotisPanelAccess access(makePanelOps(_device, &_panelMetadata));
+    const bool written = access.setLightOutput(desired, actual, actualKnown, errorMessage, selectorRestored);
+    if (!written) {
+        logWarning("Panel light write refused: "
+            + (errorMessage && !errorMessage->empty() ? *errorMessage : std::string("unknown error")));
+    } else {
+        logInfo(std::string("Panel light write completed: UserOutputValue=")
+            + (actual && *actual ? "1" : "0") + ".");
+    }
+    return written;
+}
+
 HeliotisC4::FeatureList HeliotisC4Device::readFeatures(std::string* errorMessage) const
 {
     std::scoped_lock lock(_stateMutex, _sdkMutex);
@@ -2121,6 +2304,9 @@ bool HeliotisC4Device::writeFeature(
     }
     const bool succeeded = check(result, errorMessage);
     if (succeeded) {
+        // Access modes can change with selector state; the next panel sample reloads them.
+        _panelMetadata.clear();
+        _panelMetadataLoaded = false;
         logInfo("Feature write completed: " + name + "=" + trimmedValue + ".");
         if (name == "TriggerSelector" || name == "TriggerMode" || name == "TriggerSource") {
             logInfo("Current trigger configuration: "
@@ -2175,7 +2361,11 @@ bool HeliotisC4Device::executeCommand(const std::string& name, std::string* erro
         return false;
     }
     const bool succeeded = check(C4Dev_executeCommand(_device, name.c_str()), errorMessage);
-    if (succeeded) logInfo("Command completed: " + name + ".");
+    if (succeeded) {
+        _panelMetadata.clear();
+        _panelMetadataLoaded = false;
+        logInfo("Command completed: " + name + ".");
+    }
     else logWarning("Command failed for " + name + ": "
         + (errorMessage && !errorMessage->empty() ? *errorMessage : lastSdkError()));
     return succeeded;
