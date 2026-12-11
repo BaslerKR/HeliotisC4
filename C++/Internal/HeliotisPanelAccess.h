@@ -483,7 +483,8 @@ private:
             "Temperature", "DeviceTemperature", PanelObservationTone::Neutral,
             PanelObservationPlacement::Telemetry);
         entry.icon = "thermometer";
-        entry.compactLabel = "Temp";
+        // No compact caption: the loaded glyph itself carries the label, while
+        // the full Temperature label stays in the tooltip/accessible text.
         if (info->type != FeatureType::Float) {
             unavailable(entry, "The feature type is not a float temperature.");
             output->entries.push_back(std::move(entry));
