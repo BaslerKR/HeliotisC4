@@ -220,6 +220,8 @@ struct PanelObservationEntry {
     std::string sourceFeature;
     std::string unit;
     std::string icon;
+    std::string compactLabel;
+    std::string stateLabel;
     PanelObservationKind kind = PanelObservationKind::String;
     PanelObservationTone tone = PanelObservationTone::Neutral;
     PanelObservationPlacement placement = PanelObservationPlacement::Indicator;

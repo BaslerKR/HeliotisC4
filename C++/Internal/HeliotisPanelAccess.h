@@ -92,14 +92,15 @@ public:
             return false;
         }
         try {
-            readDirectBooleans(metadata, output);
-            readSelectorGroup(metadata, output, "AcquisitionStatusSelector", "AcquisitionStatus",
-                {{"frame-wait", "Frame Wait", "FrameTriggerWait", PanelObservationTone::Attention},
-                 {"recording-wait", "Recording Wait", "RecordingTriggerWait", PanelObservationTone::Attention},
-                 {"frame-active", "Frame Active", "FrameActive", PanelObservationTone::Active}});
-            readSelectorGroup(metadata, output, "TransferStatusSelector", "TransferStatus",
-                {{"streaming", "Streaming", "Streaming", PanelObservationTone::Active}});
             readTemperature(metadata, output);
+            readDirectBooleans(metadata, output, false);
+            readSelectorGroup(metadata, output, "AcquisitionStatusSelector", "AcquisitionStatus",
+                {{"frame-wait", "Frame Wait", "Frame wait", "FrameTriggerWait", PanelObservationTone::Attention},
+                 {"recording-wait", "Recording Wait", "Rec. wait", "RecordingTriggerWait", PanelObservationTone::Attention},
+                 {"frame-active", "Frame Active", "Frame active", "FrameActive", PanelObservationTone::Active}});
+            readSelectorGroup(metadata, output, "TransferStatusSelector", "TransferStatus",
+                {{"streaming", "Streaming", "Streaming", "Streaming", PanelObservationTone::Active}});
+            readDirectBooleans(metadata, output, true);
             readLightEntry(metadata, output);
         } catch (...) {
             output->entries.clear();
@@ -227,6 +228,7 @@ private:
     struct SelectorSpec {
         const char* id;
         const char* label;
+        const char* compactLabel;
         const char* selectorValue;
         PanelObservationTone toneWhenTrue;
     };
@@ -272,6 +274,7 @@ private:
     {
         entry.available = false;
         entry.value.reset();
+        entry.stateLabel.clear();
         entry.unavailableReason = std::move(reason);
     }
 
@@ -282,28 +285,35 @@ private:
     }
 
     void readDirectBooleans(const std::map<std::string, PanelFeatureInfo>& metadata,
-                            PanelObservation* output) const
+                            PanelObservation* output, const bool recordingPhase) const
     {
         struct Spec {
             const char* id;
             const char* label;
+            const char* compactLabel;
             const char* source;
             PanelObservationTone tone;
             bool attentionWhenFalse;
+            const char* stateWhenTrue;
+            const char* stateWhenFalse;
         };
         static constexpr std::array<const Spec, 3> specs{{
-            {"stage-initialized", "Stage Initialized", "StageInitialized",
-             PanelObservationTone::Positive, true},
-            {"stage-motion", "Stage Motion", "StageInMotion",
-             PanelObservationTone::Active, false},
-            {"recording-active", "Recording Active", "RecordingActive",
-             PanelObservationTone::Active, false},
+            {"stage-initialized", "Stage Initialized", "Stage Init", "StageInitialized",
+             PanelObservationTone::Positive, true, "Ready", "Required"},
+            {"stage-motion", "Stage Motion", "Motion", "StageInMotion",
+             PanelObservationTone::Active, false, "Moving", "Stopped"},
+            {"recording-active", "Recording Active", "Recording", "RecordingActive",
+             PanelObservationTone::Active, false, "Active", "Off"},
         }};
-        for (const auto& spec : specs) {
+        const Spec* const activeSpecs = recordingPhase ? &specs[2] : &specs[0];
+        const std::size_t activeCount = recordingPhase ? 1 : 2;
+        for (std::size_t specIndex = 0; specIndex < activeCount; ++specIndex) {
+            const Spec& spec = activeSpecs[specIndex];
             const PanelFeatureInfo* info = find(metadata, spec.source);
             if (!info) continue;
             PanelObservationEntry entry = baseEntry(PanelObservationKind::Boolean, spec.id, spec.label,
                 spec.source, spec.tone, PanelObservationPlacement::Indicator);
+            entry.compactLabel = spec.compactLabel;
             if (!integerLike(*info)) {
                 unavailable(entry, "The feature type is not a boolean state.");
             } else if (!readable(*info)) {
@@ -316,6 +326,7 @@ private:
                 } else {
                     entry.available = true;
                     entry.value = value != 0;
+                    entry.stateLabel = value != 0 ? spec.stateWhenTrue : spec.stateWhenFalse;
                     if (spec.attentionWhenFalse && value == 0)
                         entry.tone = PanelObservationTone::Attention;
                 }
@@ -324,7 +335,7 @@ private:
             output->entries.push_back(std::move(entry));
         }
 
-        const PanelFeatureInfo* position = find(metadata, "Position");
+        const PanelFeatureInfo* position = recordingPhase ? nullptr : find(metadata, "Position");
         if (position) {
             PanelObservationEntry entry = baseEntry(PanelObservationKind::Float, "position", "Position",
                 "Position", PanelObservationTone::Neutral, PanelObservationPlacement::Telemetry);
@@ -341,6 +352,7 @@ private:
                 } else {
                     entry.available = true;
                     entry.value = value;
+                    entry.compactLabel = "Stage";
                     entry.unit = panelUnitFromDescription(position->description);
                 }
             }
@@ -358,8 +370,10 @@ private:
         std::vector<PanelObservationEntry> entries;
         entries.reserve(specs.size());
         const auto makeEntry = [&](const SelectorSpec& spec) {
-            return baseEntry(PanelObservationKind::Boolean, spec.id, spec.label,
+            PanelObservationEntry entry = baseEntry(PanelObservationKind::Boolean, spec.id, spec.label,
                 statusFeature, spec.toneWhenTrue, PanelObservationPlacement::Indicator);
+            entry.compactLabel = spec.compactLabel;
+            return entry;
         };
         if (selectorInfo->type != FeatureType::Enumeration || !integerLike(*statusInfo)
             || !readable(*selectorInfo) || !readable(*statusInfo)) {
@@ -425,6 +439,9 @@ private:
                     } else {
                         entry.available = true;
                         entry.value = value != 0;
+                        entry.stateLabel = spec.toneWhenTrue == PanelObservationTone::Attention
+                            ? (value != 0 ? "Waiting" : "No")
+                            : (value != 0 ? "Active" : "Off");
                         if (value == 0) entry.tone = PanelObservationTone::Neutral;
                     }
                 }
@@ -466,6 +483,7 @@ private:
             "Temperature", "DeviceTemperature", PanelObservationTone::Neutral,
             PanelObservationPlacement::Telemetry);
         entry.icon = "thermometer";
+        entry.compactLabel = "Temp";
         if (info->type != FeatureType::Float) {
             unavailable(entry, "The feature type is not a float temperature.");
             output->entries.push_back(std::move(entry));

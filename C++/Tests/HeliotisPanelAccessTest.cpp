@@ -230,8 +230,8 @@ int main()
         require(access.readObservation(&sample, &error), "A restore failure must keep the sample shape.");
         require(sample.selectorRestoreFailed, "A restore failure must invalidate the sample.");
         const auto* frameWait = findEntry(sample, "frame-wait");
-        require(frameWait && !frameWait->available && !frameWait->value,
-                "Entries of a failed-restore group must be dropped to unknown.");
+        require(frameWait && !frameWait->available && !frameWait->value && frameWait->stateLabel.empty(),
+                "Entries of a failed-restore group must be dropped to unknown without a state word.");
     }
 
     // Unsupported features are omitted; an incompatible light route is unavailable.

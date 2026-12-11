@@ -1557,6 +1557,8 @@ void HeliotisC4SourceController::publishObservation(heliotis::PanelObservation s
             : raw.placement == heliotis::PanelObservationPlacement::ActionState
                 ? DeviceObservationPlacement::ActionState : DeviceObservationPlacement::Indicator;
         entry.iconId = raw.icon;
+        entry.compactLabel = raw.compactLabel;
+        entry.stateLabel = raw.stateLabel;
         entry.supported = raw.supported;
         entry.available = raw.available && !restoreFailed;
         entry.quality = entry.available ? DeviceObservationQuality::Fresh
@@ -1564,6 +1566,7 @@ void HeliotisC4SourceController::publishObservation(heliotis::PanelObservation s
         entry.unavailableReason = restoreFailed
             ? "The selector could not be restored; the sample is invalid."
             : raw.unavailableReason;
+        if (entry.quality == DeviceObservationQuality::Unknown) entry.stateLabel.clear();
         if (entry.available && raw.value) entry.value = *raw.value;
         snapshot.entries.push_back(std::move(entry));
     }
