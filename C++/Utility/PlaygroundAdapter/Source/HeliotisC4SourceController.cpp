@@ -1672,7 +1672,9 @@ void HeliotisC4SourceController::publishLightState(const bool known, const bool 
             }
         }
         if (!found) return;
-        snapshot.observedUnixMs = QDateTime::currentMSecsSinceEpoch();
+        // A light-only patch is not a full sample: preserve the cached
+        // snapshot's observedUnixMs so aged rows are not restamped as fresh.
+        // The next successful full sample stamps a new sampling time.
         snapshot.sequence = ++_observationSequence;
         std::string validationError;
         if (!deviceObservationSnapshotValid(snapshot, &validationError)) {

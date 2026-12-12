@@ -286,7 +286,12 @@ private:
     /** Commits one device sample on the owner thread and notifies the listener. */
     void publishObservation(heliotis::PanelObservation sample, bool restoreFailed,
                             const std::string& expectedConnection, std::uint64_t generation);
-    /** @brief Applies the light transaction's authoritative readback on the owner thread. */
+    /**
+     * @brief Applies the light transaction's authoritative readback on the owner thread.
+     * @note The patch advances the snapshot sequence and updates only the light
+     *       entry; it preserves the full sample's `observedUnixMs` so the host
+     *       does not age-stamp every cached row as freshly sampled.
+     */
     void publishLightState(bool known, bool on, const std::string& connection);
     /** @brief Advances the observation generation, fencing every in-flight sample. */
     void bumpObservationGeneration() { _observationGeneration.fetch_add(1, std::memory_order_relaxed); }

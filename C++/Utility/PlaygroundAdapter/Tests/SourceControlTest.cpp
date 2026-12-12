@@ -1,6 +1,7 @@
 #include "HeliotisC4SourceController.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QElapsedTimer>
 #include <QThread>
 
@@ -796,6 +797,178 @@ int main(int argc, char** argv)
                             && observations.back().entries.front().quality == DeviceObservationQuality::Fresh;
                     }),
                     "Sampling must publish fresh entries again after disarm.");
+
+            // Regression (PR #907 Dot P1): a light-only patch must preserve the
+            // full sample's observedUnixMs. The host applies that timestamp to
+            // every row, so restamping it would make aged temperature/position
+            // look freshly sampled although only the light readback changed.
+            {
+                heliotis::PanelObservationEntry position;
+                position.id = "position";
+                position.label = "Position";
+                position.sourceFeature = "Position";
+                position.unit = "mm";
+                position.kind = heliotis::PanelObservationKind::Float;
+                position.placement = heliotis::PanelObservationPlacement::Telemetry;
+                position.supported = true;
+                position.available = true;
+                position.value = 12.5;
+                fake::panelObservation.entries.push_back(position);
+                fake::lightState = false;
+                fake::panelFails = false;
+                fake::panelDelayMs.store(0);
+
+                const auto findEntry = [](const DeviceObservationSnapshot& snapshot, const char* id)
+                    -> std::optional<DeviceObservationEntry> {
+                    for (const auto& entry : snapshot.entries) {
+                        if (entry.id == id) return std::optional<DeviceObservationEntry>{entry};
+                    }
+                    return std::nullopt;
+                };
+                const auto snapshotWithSequence = [&](const std::uint64_t sequence)
+                    -> std::optional<DeviceObservationSnapshot> {
+                    std::lock_guard<std::mutex> lock(observationMutex);
+                    for (const auto& snapshot : observations) {
+                        if (snapshot.sequence == sequence)
+                            return std::optional<DeviceObservationSnapshot>{snapshot};
+                    }
+                    return std::nullopt;
+                };
+                const auto waitForSequence = [&](const std::uint64_t sequence) {
+                    return waitFor([&] { return snapshotWithSequence(sequence).has_value(); });
+                };
+                const auto freshFullSample = [&](const char* message) {
+                    std::size_t marker = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(observationMutex);
+                        marker = observations.size();
+                    }
+                    require(controller.refreshObservationsNow(), message);
+                    require(waitFor([&] {
+                                std::lock_guard<std::mutex> lock(observationMutex);
+                                return observations.size() > marker && !observations.back().entries.empty()
+                                    && observations.back().entries.front().quality
+                                        == DeviceObservationQuality::Fresh;
+                            }),
+                            message);
+                    return controller.observationSnapshot();
+                };
+                // Poll until the wall clock is strictly past the sample time so
+                // a restamp is observable by exact timestamp comparison.
+                const auto waitPast = [&](const std::int64_t time) {
+                    return waitFor([time] { return QDateTime::currentMSecsSinceEpoch() > time + 2; });
+                };
+
+                std::optional<ApiResult<QJsonValue>> patchResult;
+                const auto invokePatch = [&](const QString& callId, const bool on) {
+                    patchResult.reset();
+                    return execution->requestToolWithProgress(callId, QStringLiteral("heliotis-c4.light"), 1,
+                        QJsonObject{{QStringLiteral("connectionId"), connection},
+                                    {QStringLiteral("on"), on}},
+                        {}, [&patchResult](ApiResult<QJsonValue> result) { patchResult = std::move(result); });
+                };
+
+                // Known readback patch over an aged full sample, then a delayed sample.
+                const auto oldSample = freshFullSample("A full sample must seed the light-patch regression.");
+                require(oldSample && oldSample->entries.size() == 3 && oldSample->observedUnixMs > 0,
+                        "The seeded full sample must carry temperature, light and position.");
+                const std::int64_t oldTime = oldSample->observedUnixMs;
+                const std::uint64_t oldSequence = oldSample->sequence;
+                const auto oldTemperature = findEntry(*oldSample, "temperature");
+                const auto oldPosition = findEntry(*oldSample, "position");
+                require(oldTemperature && oldTemperature->value == DeviceParameterValue{36.2}
+                            && oldPosition && oldPosition->value == DeviceParameterValue{12.5},
+                        "The seeded sample must carry the aged temperature and position values.");
+                require(waitPast(oldTime), "The wall clock must advance past the seeded sample time.");
+
+                fake::panelDelayMs.store(400);
+                fake::lightMode = fake::LightMode::None;
+                require(invokePatch(QStringLiteral("light-patch-known"), true).succeeded()
+                            && waitFor([&] { return patchResult.has_value(); })
+                            && patchResult->succeeded()
+                            && patchResult->value().toObject().value("on").toBool(),
+                        "The known light patch must complete with its confirmed readback.");
+                // publishLightState notifies before the tool completes, so the
+                // patch snapshot is already in history ahead of the delayed sample.
+                const auto knownPatch = snapshotWithSequence(oldSequence + 1);
+                require(knownPatch.has_value(), "The known light patch must publish the next sequence.");
+                if (knownPatch) {
+                    const auto patchTemperature = findEntry(*knownPatch, "temperature");
+                    const auto patchPosition = findEntry(*knownPatch, "position");
+                    const auto patchLight = findEntry(*knownPatch, "light");
+                    require(knownPatch->observedUnixMs == oldTime,
+                            "A known light-only patch must preserve the full sample timestamp, "
+                            "not restamp every row.");
+                    require(knownPatch->sequence == oldSequence + 1,
+                            "A known light-only patch must advance the snapshot sequence.");
+                    require(patchTemperature && patchTemperature->value == DeviceParameterValue{36.2}
+                                && patchPosition && patchPosition->value == DeviceParameterValue{12.5},
+                            "A known light-only patch must leave aged temperature and position untouched.");
+                    require(patchLight && patchLight->available
+                                && patchLight->quality == DeviceObservationQuality::Fresh
+                                && patchLight->value == DeviceParameterValue{true},
+                            "A known light-only patch must publish the immediate switch readback.");
+                }
+                require(waitForSequence(oldSequence + 2),
+                        "The delayed full sample after the known patch must land.");
+                const auto delayedSample = snapshotWithSequence(oldSequence + 2);
+                require(delayedSample && delayedSample->observedUnixMs > oldTime,
+                        "The next successful full sample must stamp a new sampling time.");
+
+                // Unknown readback patch over the delayed sample, then a failed
+                // sample marks the cache stale, then sampling recovers.
+                const std::int64_t secondTime = delayedSample->observedUnixMs;
+                const std::uint64_t secondSequence = delayedSample->sequence;
+                require(waitPast(secondTime), "The wall clock must advance past the delayed sample time.");
+                fake::panelDelayMs.store(400);
+                fake::panelFails = true;
+                fake::lightMode = fake::LightMode::Unknown;
+                require(invokePatch(QStringLiteral("light-patch-unknown"), false).succeeded()
+                            && waitFor([&] { return patchResult.has_value(); })
+                            && !patchResult->succeeded()
+                            && patchResult->error()->details.value("effect") == QLatin1String("unknown")
+                            && patchResult->error()->details.value("on").isUndefined(),
+                        "The unknown light patch must fail as unknown without a false state.");
+                const auto unknownPatch = snapshotWithSequence(secondSequence + 1);
+                require(unknownPatch.has_value(), "The unknown light patch must publish the next sequence.");
+                if (unknownPatch) {
+                    const auto patchTemperature = findEntry(*unknownPatch, "temperature");
+                    const auto patchPosition = findEntry(*unknownPatch, "position");
+                    const auto patchLight = findEntry(*unknownPatch, "light");
+                    require(unknownPatch->observedUnixMs == secondTime,
+                            "An unknown light-only patch must preserve the full sample timestamp, "
+                            "not restamp every row.");
+                    require(unknownPatch->sequence == secondSequence + 1,
+                            "An unknown light-only patch must advance the snapshot sequence.");
+                    require(patchTemperature && patchTemperature->value == DeviceParameterValue{36.2}
+                                && patchPosition && patchPosition->value == DeviceParameterValue{12.5},
+                            "An unknown light-only patch must leave aged temperature and position untouched.");
+                    require(patchLight && !patchLight->available
+                                && patchLight->quality == DeviceObservationQuality::Unknown
+                                && !patchLight->value
+                                && patchLight->unavailableReason == "The light output could not be confirmed.",
+                            "An unknown light-only patch must invalidate only the switch entry.");
+                }
+                require(waitForSequence(secondSequence + 2),
+                        "The failed delayed sample must mark the cached entries stale.");
+                const auto staleAfterFailure = snapshotWithSequence(secondSequence + 2);
+                require(staleAfterFailure && staleAfterFailure->observedUnixMs == secondTime
+                            && !staleAfterFailure->entries.empty()
+                            && staleAfterFailure->entries.front().quality
+                                == DeviceObservationQuality::Stale,
+                        "A stale transition after the unknown patch must keep the sample timestamp.");
+                fake::panelFails = false;
+                fake::lightMode = fake::LightMode::None;
+                fake::panelDelayMs.store(0);
+                const auto recovered = freshFullSample("Sampling must recover after the failed sample.");
+                require(recovered && recovered->sequence > secondSequence + 2
+                            && recovered->observedUnixMs > secondTime,
+                        "The next successful full sample after a failed one must stamp a new time.");
+                const auto recoveredLight = recovered ? findEntry(*recovered, "light") : std::nullopt;
+                require(recoveredLight && recoveredLight->available
+                            && recoveredLight->value == DeviceParameterValue{true},
+                        "The recovered full sample must re-observe the light output.");
+            }
 
             // Light tool: confirmed readback, unknown refusal, and connection fencing.
             std::optional<ApiResult<QJsonValue>> lightResult;
