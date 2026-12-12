@@ -45,28 +45,20 @@ ComboBox {
         border.width: 1
     }
 
-    indicator: Canvas {
-        implicitWidth: 10
-        implicitHeight: 6
+    indicator: Image {
+        implicitWidth: 4
+        implicitHeight: 2
+        width: 4
+        height: 2
         anchors.right: parent.right
-        anchors.rightMargin: 8
+        anchors.rightMargin: 7
         anchors.verticalCenter: parent.verticalCenter
-        onPaint: {
-            var ctx = getContext("2d");
-            ctx.reset();
-            ctx.fillStyle = control.enabled ? control.ink : "#9b9b9a";
-            ctx.beginPath();
-            ctx.moveTo(0, 0);
-            ctx.lineTo(10, 0);
-            ctx.lineTo(5, 6);
-            ctx.closePath();
-            ctx.fill();
-        }
-        Connections {
-            target: control
-            function onEnabledChanged() {
-                parent.requestPaint();
-            }
-        }
+        source: !control.enabled ? "assets/chevron-down-disabled.svg"
+            : ((control.popup && control.popup.visible)
+               ? "assets/chevron-down-blue.svg"
+               : (control.hovered ? "assets/chevron-down-hover.svg"
+                                  : "assets/chevron-down-neutral.svg"))
+        sourceSize.width: 4
+        sourceSize.height: 2
     }
 }

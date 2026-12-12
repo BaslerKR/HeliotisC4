@@ -203,8 +203,6 @@ Item {
     onCanEditChanged: {
         if (!root.canEdit && root.editing)
             root.cancelEdit();
-        upArrowCanvas.requestPaint();
-        downArrowCanvas.requestPaint();
     }
     onDisplayTextChanged: {
         if (!root.editing)
@@ -291,61 +289,51 @@ Item {
     Column {
         visible: root.showArrows
         anchors.right: parent.right
-        anchors.rightMargin: 2
+        anchors.rightMargin: 0
         anchors.verticalCenter: parent.verticalCenter
         spacing: 0
 
         Button {
+            id: upButton
             width: 16
-            height: 11
+            height: 12
             enabled: root.canEdit
             focusPolicy: Qt.NoFocus
             Accessible.name: root.paramLabel
             background: Item {}
-            Canvas {
-                id: upArrowCanvas
+            Image {
                 anchors.centerIn: parent
-                width: 16
-                height: 11
-                onPaint: {
-                    var ctx = getContext("2d");
-                    ctx.reset();
-                    ctx.fillStyle = root.canEdit ? root.ink : root.disabledInk;
-                    ctx.beginPath();
-                    ctx.moveTo(4, 8);
-                    ctx.lineTo(8, 3);
-                    ctx.lineTo(12, 8);
-                    ctx.closePath();
-                    ctx.fill();
-                }
+                width: 4
+                height: 2
+                source: !upButton.enabled ? "assets/chevron-up-disabled.svg"
+                    : (upButton.down ? "assets/chevron-up-blue.svg"
+                                     : (upButton.hovered ? "assets/chevron-up-hover.svg"
+                                                         : "assets/chevron-up-neutral.svg"))
+                sourceSize.width: 4
+                sourceSize.height: 2
             }
             onPressed: root.stepNow(1)
             onCanceled: {}
         }
 
         Button {
+            id: downButton
             width: 16
-            height: 11
+            height: 12
             enabled: root.canEdit
             focusPolicy: Qt.NoFocus
             Accessible.name: root.paramLabel
             background: Item {}
-            Canvas {
-                id: downArrowCanvas
+            Image {
                 anchors.centerIn: parent
-                width: 16
-                height: 11
-                onPaint: {
-                    var ctx = getContext("2d");
-                    ctx.reset();
-                    ctx.fillStyle = root.canEdit ? root.ink : root.disabledInk;
-                    ctx.beginPath();
-                    ctx.moveTo(4, 3);
-                    ctx.lineTo(12, 3);
-                    ctx.lineTo(8, 8);
-                    ctx.closePath();
-                    ctx.fill();
-                }
+                width: 4
+                height: 2
+                source: !downButton.enabled ? "assets/chevron-down-disabled.svg"
+                    : (downButton.down ? "assets/chevron-down-blue.svg"
+                                       : (downButton.hovered ? "assets/chevron-down-hover.svg"
+                                                             : "assets/chevron-down-neutral.svg"))
+                sourceSize.width: 4
+                sourceSize.height: 2
             }
             onPressed: root.stepNow(-1)
             onCanceled: {}

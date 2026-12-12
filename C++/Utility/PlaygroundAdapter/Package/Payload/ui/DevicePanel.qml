@@ -714,9 +714,10 @@ Rectangle {
 
     function columnSplitX() {
         var viewport = scopeCard.width - 8;
-        if (root.featureSplitRatio >= 0)
-            return 4 + root.featureSplitRatio * viewport;
-        return 9 + viewport * 0.6;
+        var split = root.featureSplitRatio >= 0
+            ? 4 + root.featureSplitRatio * viewport
+            : 9 + viewport * 0.6;
+        return Math.max(74, Math.min(scopeCard.width - 74, split));
     }
 
     // Header section boundary: 6 DIP left of the editor column edge,
@@ -1417,23 +1418,27 @@ Rectangle {
                             }
 
                             MouseArea {
+                                id: headerDividerDrag
                                 x: root.headerSplitX() - 4 - 6
                                 width: 12
                                 anchors.top: parent.top
                                 anchors.bottom: parent.bottom
                                 cursorShape: Qt.SizeHorCursor
-                                property real pressX: 0
+                                property real pressHeaderX: 0
                                 property real pressSplit: 0
                                 onPressed: function (mouse) {
-                                    pressX = mouse.x;
+                                    pressHeaderX = headerDividerDrag.mapToItem(
+                                        headerRow, mouse.x, mouse.y).x;
                                     pressSplit = root.columnSplitX();
                                 }
                                 onPositionChanged: function (mouse) {
                                     if (pressed) {
+                                        var headerX = headerDividerDrag.mapToItem(
+                                            headerRow, mouse.x, mouse.y).x;
                                         var viewport = scopeCard.width - 8;
                                         var split = Math.max(74, Math.min(
                                             scopeCard.width - 74,
-                                            pressSplit + (mouse.x - pressX)));
+                                            pressSplit + (headerX - pressHeaderX)));
                                         root.featureSplitRatio = (split - 4) / viewport;
                                     }
                                 }
@@ -1517,40 +1522,16 @@ Rectangle {
                                     anchors.verticalCenter: parent.verticalCenter
                                     height: 26
 
-                                    Canvas {
-                                        id: disclosureCanvas
+                                    Image {
                                         anchors.centerIn: parent
-                                        width: 10
-                                        height: 10
-                                        onPaint: {
-                                            var ctx = getContext("2d");
-                                            ctx.reset();
-                                            ctx.strokeStyle = root.ink;
-                                            ctx.lineWidth = 1.5;
-                                            ctx.lineCap = "round";
-                                            ctx.lineJoin = "round";
-                                            ctx.beginPath();
-                                            if (root.collapsedCategories[rowItem.modelData.pathKey] === true
-                                                    && !root.filtering) {
-                                                ctx.moveTo(3, 1);
-                                                ctx.lineTo(8, 5);
-                                                ctx.lineTo(3, 9);
-                                            } else {
-                                                ctx.moveTo(1, 3);
-                                                ctx.lineTo(5, 8);
-                                                ctx.lineTo(9, 3);
-                                            }
-                                            ctx.stroke();
-                                        }
-                                        Connections {
-                                            target: root
-                                            function onCollapsedCategoriesChanged() {
-                                                disclosureCanvas.requestPaint();
-                                            }
-                                            function onFilteringChanged() {
-                                                disclosureCanvas.requestPaint();
-                                            }
-                                        }
+                                        width: 16
+                                        height: 16
+                                        source: (root.collapsedCategories[rowItem.modelData.pathKey] === true
+                                                 && !root.filtering)
+                                                ? "assets/forward-48.png"
+                                                : "assets/drop-down-arrow-48.png"
+                                        sourceSize.width: 16
+                                        sourceSize.height: 16
                                     }
 
                                     MouseArea {
