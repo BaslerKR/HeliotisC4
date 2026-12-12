@@ -54,8 +54,6 @@ ComboBox {
     }
 
     indicator: Image {
-        implicitWidth: control.themeMetrics.INDICATOR_WIDTH
-        implicitHeight: control.themeMetrics.INDICATOR_HEIGHT
         width: control.themeMetrics.INDICATOR_WIDTH
         height: control.themeMetrics.INDICATOR_HEIGHT
         anchors.right: parent.right
