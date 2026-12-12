@@ -10,9 +10,13 @@
 // data and intents go through the public host `devicePanel` bridge only:
 // lifecycle via request() with the press-captured controls token,
 // parameters via write() with the token captured when editing starts,
-// the stage-init/light actions via invokeAction(id, token) with the
-// token captured on press (no desired argument - the bridge reads the
-// authoritative light state), and favorites via setFavorite(). Prompts,
+// command rows via execute(scope, name, token) when the entry is
+// executable, stage-init via invokeAction("stage-init", token), and the
+// light switch via its dedicated invokeSwitchAction("light", token)
+// path, offered only while the action is a switch backed by a fresh,
+// available boolean light observation (no desired argument in either
+// case - the bridge reads the authoritative state). Favorites go
+// through setFavorite(). Prompts,
 // faults and in-progress operations stay with the host native fallback,
 // which replaces this surface while they are active.
 //
@@ -62,6 +66,12 @@ Rectangle {
     readonly property var stageInitAction: root.actionsNow ? (root.actionsNow["stage-init"] || null) : null
     readonly property var lightAction: root.actionsNow ? (root.actionsNow["light"] || null) : null
     readonly property var lightObs: root.observationsNow ? (root.observationsNow["light"] || null) : null
+    readonly property bool lightSwitchReady: root.lightAction !== null
+        && root.lightAction.isSwitch === true
+        && root.lightObs !== null && root.lightObs.kind === "boolean"
+        && root.lightObs.quality === "fresh" && root.lightObs.available === true
+    readonly property bool lightEnabled: root.lightSwitchReady
+        && root.lightAction.enabled === true
 
     property string selectedTargetId: devicePanel.selectedTargetId ? String(devicePanel.selectedTargetId) : ""
     property bool targetEditing: false
@@ -139,8 +149,18 @@ Rectangle {
         var actionId = button.pressActionId;
         var token = button.pressToken;
         root.clearPress(button);
-        if (devicePanel.invokeAction)
-            devicePanel.invokeAction(actionId, token);
+        if (actionId === "stage-init" && devicePanel.invokeAction)
+            devicePanel.invokeAction("stage-init", token);
+    }
+
+    function executeSwitchPress(button) {
+        if (!button.pressCaptured)
+            return;
+        var actionId = button.pressActionId;
+        var token = button.pressToken;
+        root.clearPress(button);
+        if (actionId === "light" && root.lightSwitchReady && devicePanel.invokeSwitchAction)
+            devicePanel.invokeSwitchAction("light", token);
     }
 
     // --- target selector sync ---------------------------------------------
@@ -357,7 +377,8 @@ Rectangle {
     }
 
     function disabledReasonFor(entry) {
-        if (!entry || entry.available === true && entry.writable === true)
+        if (!entry || entry.available === true
+                && (entry.writable === true || entry.executable === true))
             return "";
         var reason = entry.disabledReason ? String(entry.disabledReason) : "";
         if (reason === "")
@@ -410,7 +431,9 @@ Rectangle {
                     + "\x1f" + path.join("/")
                     + "\x1f" + (entry.kind ? String(entry.kind) : "")
                     + "\x1f" + (entry.representation ? String(entry.representation) : "")
-                    + "\x1f" + (entry.unit ? String(entry.unit) : ""));
+                    + "\x1f" + (entry.unit ? String(entry.unit) : "")
+                    + "\x1f" + (entry.order !== undefined && entry.order !== null
+                                ? String(entry.order) : ""));
             }
         }
         return parts.join("\x1e");
@@ -430,7 +453,21 @@ Rectangle {
             return;
         }
         var names = Object.keys(byName);
+        // Preserve the model order carried by entry.order; the label/name
+        // tie-break only applies when order is absent or equal.
         names.sort(function (a, b) {
+            var entryA = byName[a];
+            var entryB = byName[b];
+            var orderA = entryA && entryA.order !== undefined && entryA.order !== null
+                         ? Number(entryA.order) : null;
+            var orderB = entryB && entryB.order !== undefined && entryB.order !== null
+                         ? Number(entryB.order) : null;
+            if (orderA !== null && orderB !== null && orderA !== orderB)
+                return orderA < orderB ? -1 : 1;
+            if (orderA !== null && orderB === null)
+                return -1;
+            if (orderA === null && orderB !== null)
+                return 1;
             var la = String(byName[a].label || a);
             var lb = String(byName[b].label || b);
             if (la < lb)
@@ -1001,7 +1038,7 @@ Rectangle {
                     visible: root.lightAction !== null
                     glyphSource: "assets/light-48.png"
                     stateOn: root.lightAction ? root.lightAction.checked === true : false
-                    enabled: root.lightAction ? root.lightAction.enabled === true : false
+                    enabled: root.lightEnabled
                     Accessible.name: {
                         var label = root.lightAction && root.lightAction.label
                             ? String(root.lightAction.label) : qsTr("Light");
@@ -1030,7 +1067,7 @@ Rectangle {
                     Layout.alignment: Qt.AlignVCenter
                     onPressed: root.captureActionPress(lightButton, "light")
                     onCanceled: root.clearPress(lightButton)
-                    onClicked: root.executeActionPress(lightButton)
+                    onClicked: root.executeSwitchPress(lightButton)
                     onEnabledChanged: {
                         if (!enabled)
                             root.clearPress(lightButton);
@@ -1544,8 +1581,7 @@ Rectangle {
                                         palette.highlight: sysPalette.highlight
                                         enabled: rowItem.rowEntry
                                                  && rowItem.rowEntry.available === true
-                                                 && rowItem.rowEntry.readable === true
-                                                 && rowItem.rowEntry.writable === true
+                                                 && rowItem.rowEntry.executable === true
                                         opacity: enabled ? 1.0 : 0.45
                                         Accessible.name: String(rowItem.modelData.label) + " execute"
                                         Accessible.description: root.disabledReasonFor(rowItem.rowEntry)
@@ -1577,8 +1613,9 @@ Rectangle {
                                             var token = commandButton.pressToken;
                                             commandButton.pressCaptured = false;
                                             commandButton.pressToken = undefined;
-                                            devicePanel.write(rowItem.modelData.scope,
-                                                              rowItem.modelData.name, token, true);
+                                            if (devicePanel.execute)
+                                                devicePanel.execute(rowItem.modelData.scope,
+                                                                    rowItem.modelData.name, token);
                                         }
                                         onEnabledChanged: {
                                             if (!enabled) {
