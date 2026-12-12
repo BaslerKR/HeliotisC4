@@ -24,11 +24,10 @@
 // body insets 8/12 DIP with 8 DIP row spacing, 24 DIP control height,
 // 10 DIP card/frame radius, 26 DIP tree rows in a 60/40 Feature/Value
 // split, a 29 DIP telemetry row, a 1 DIP separator and a 28 DIP search
-// strip. Surfaces and text use the SystemPalette base/text and
-// window/windowText roles (never the OS button role); the remaining
-// constants are the Resources factory palette values for the semantic
-// roles SystemPalette does not expose (border, secondary text and the
-// status tones), so the approved appearance is kept at the factory theme.
+// strip. Colors, fonts and shared metric tokens come from the host
+// devicePanel.theme bridge (Resources palette roles and active QSS
+// metrics, never the OS button role); plugin-specific V3 geometry
+// (columns, rows, separators) stays local.
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
@@ -38,22 +37,44 @@ Rectangle {
 
     objectName: "DevicePanel"
     readonly property int playgroundPanelContract: 2
-    color: sysPalette.window
+    color: root.surface
 
-    readonly property color ink: sysPalette.text
-    readonly property color surface: sysPalette.base
-    readonly property color secondaryInk: "#6e6e6d"
-    readonly property color borderInk: "#d9d9d8"
-    readonly property color hoverInk: "#8eafd1"
-    readonly property color focusInk: "#15487f"
-    readonly property color successInk: "#10b981"
-    readonly property color warningInk: "#fb8c00"
-    readonly property color errorInk: "#dc2626"
-    readonly property color disabledInk: "#9b9b9a"
+    property var themeNow: devicePanel.theme ? devicePanel.theme : ({ colors: {}, metrics: {} })
+    readonly property var themeColors: root.themeNow.colors ? root.themeNow.colors : ({})
+    readonly property var themeMetrics: root.themeNow.metrics ? root.themeNow.metrics : ({})
+    readonly property string themeFontFamily: root.themeNow.fontFamily
+        ? String(root.themeNow.fontFamily) : ""
 
-    SystemPalette {
-        id: sysPalette
-    }
+    readonly property color ink: root.themeColors.text
+    readonly property color surface: root.themeColors.surface
+    readonly property color secondaryInk: root.themeColors.secondaryText
+    readonly property color borderInk: root.themeColors.border
+    readonly property color controlBorderInk: root.themeColors.controlBorder
+    readonly property color hoverInk: root.themeColors.hoverBorder
+    readonly property color focusInk: root.themeColors.focusBorder
+    readonly property color selectionAccentInk: root.themeColors.selectionAccent
+    readonly property color selectionInk: root.themeColors.selection
+    readonly property color successInk: root.themeColors.success
+    readonly property color warningInk: root.themeColors.warning
+    readonly property color errorInk: root.themeColors.error
+    readonly property color disabledInk: root.themeColors.disabledText
+    readonly property color disabledSurfaceInk: root.themeColors.disabledSurface
+
+    readonly property real controlBorderWidth: root.themeMetrics.CONTROL_BORDER_WIDTH
+    readonly property real controlRadius: root.themeMetrics.CONTROL_RADIUS
+    readonly property real fieldBoxHeight: root.themeMetrics.FIELD_CONTENT_HEIGHT
+        + 2 * root.themeMetrics.CONTROL_BORDER_WIDTH
+    readonly property real controlBoxHeight: root.themeMetrics.CONTROL_HEIGHT
+    readonly property real treeFrameRadius: root.themeMetrics.TREE_FRAME_RADIUS
+    readonly property real treeFrameBorderWidth: root.themeMetrics.TREE_FRAME_BORDER_WIDTH
+    readonly property real disclosureIconSize: root.themeMetrics.DISCLOSURE_ICON_SIZE
+    readonly property real searchInsetX: root.themeMetrics.LAYOUT_SEARCH_INSET_X
+    readonly property real fontBodySize: root.themeMetrics.FONT_BODY
+    readonly property real fontCaptionSize: root.themeMetrics.FONT_CAPTION
+    readonly property real fontCompactSize: root.themeMetrics.FONT_COMPACT
+    readonly property real fontTitleSize: root.themeMetrics.FONT_TITLE
+    readonly property real spaceRow: root.themeMetrics.SPACE_ROW
+    readonly property real spaceTight: root.themeMetrics.SPACE_TIGHT
 
     property var controlsNow: devicePanel.controls ? devicePanel.controls : {}
     property var observationsNow: devicePanel.observations ? devicePanel.observations : {}
@@ -716,7 +737,7 @@ Rectangle {
         var viewport = scopeCard.width - 8;
         var split = root.featureSplitRatio >= 0
             ? 4 + root.featureSplitRatio * viewport
-            : 9 + viewport * 0.6;
+            : Math.round(9.4 + viewport * 0.6);
         return Math.max(74, Math.min(scopeCard.width - 74, split));
     }
 
@@ -820,25 +841,26 @@ Rectangle {
             Layout.rightMargin: 8
             Layout.topMargin: 12
             Layout.bottomMargin: 12
-            spacing: 8
+            spacing: root.spaceRow
 
             Label {
                 objectName: "DevicePanelPackage"
                 text: root.controlsNow && root.controlsNow.package
                       ? String(root.controlsNow.package) : qsTr("Heliotis C4")
                 color: root.ink
-                font.pixelSize: 13
+                font.pixelSize: root.fontTitleSize
+                font.family: root.themeFontFamily
                 font.bold: true
                 verticalAlignment: Text.AlignVCenter
                 Accessible.name: text
                 Layout.fillWidth: true
-                Layout.preferredHeight: 24
+                Layout.preferredHeight: root.controlBoxHeight
             }
 
             RowLayout {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 24
-                spacing: 8
+                Layout.preferredHeight: root.controlBoxHeight
+                spacing: root.spaceRow
 
                 PanelComboBox {
                     id: targetCombo
@@ -853,6 +875,7 @@ Rectangle {
                     ToolTip.visible: hovered && currentText !== ""
                     ToolTip.text: currentText
                     Layout.fillWidth: true
+                    Layout.leftMargin: 4
                     Layout.alignment: Qt.AlignVCenter
 
                     onActivated: function (index) {
@@ -1006,7 +1029,7 @@ Rectangle {
                     objectName: "DevicePanelActionSeparator"
                     visible: root.stageInitAction !== null || root.lightAction !== null
                     Layout.preferredWidth: 13
-                    Layout.preferredHeight: 24
+                    Layout.preferredHeight: root.controlBoxHeight
                     Layout.alignment: Qt.AlignVCenter
 
                     Rectangle {
@@ -1114,8 +1137,8 @@ Rectangle {
                 objectName: "DevicePanelObservations"
                 visible: root.anyTelemetry || root.anyIndicator
                 color: root.surface
-                radius: 10
-                border.width: 1
+                radius: root.treeFrameRadius
+                border.width: root.treeFrameBorderWidth
                 border.color: root.borderInk
                 Layout.fillWidth: true
                 implicitHeight: obsColumn.implicitHeight
@@ -1172,7 +1195,8 @@ Rectangle {
                                         text: modelData.compactLabel ? String(modelData.compactLabel)
                                               : (modelData.label ? String(modelData.label) : String(modelData.id))
                                         color: root.secondaryInk
-                                        font.pixelSize: 12
+                                        font.pixelSize: root.fontBodySize
+                                        font.family: root.themeFontFamily
                                         Accessible.name: modelData.label ? String(modelData.label) : ""
                                         Layout.alignment: Qt.AlignVCenter
                                     }
@@ -1181,7 +1205,8 @@ Rectangle {
                                         objectName: "DevicePanelTelemetry_" + modelData.id
                                         text: root.obsText(modelData)
                                         color: root.secondaryInk
-                                        font.pixelSize: 12
+                                        font.pixelSize: root.fontBodySize
+                                        font.family: root.themeFontFamily
                                         Accessible.name: modelData.label ? String(modelData.label) : ""
                                         Accessible.description: root.obsDetail(modelData)
                                         ToolTip.visible: telemetryValueHover.hovered
@@ -1203,7 +1228,8 @@ Rectangle {
                                 objectName: "DevicePanelObservationAge"
                                 text: root.ageInfo().text
                                 color: root.secondaryInk
-                                font.pixelSize: 10
+                                font.pixelSize: root.fontCompactSize
+                                font.family: root.themeFontFamily
                                 Accessible.name: qsTr("Sample age")
                                 Accessible.description: root.ageInfo().tip
                                 ToolTip.visible: ageHover.hovered
@@ -1249,7 +1275,7 @@ Rectangle {
                                 Item {
                                     objectName: "DevicePanelIndicator_" + modelData.id
                                     Layout.fillWidth: true
-                                    implicitHeight: 36
+                                    implicitHeight: 35
 
                                     ColumnLayout {
                                         anchors.fill: parent
@@ -1262,7 +1288,8 @@ Rectangle {
                                             text: modelData.compactLabel ? String(modelData.compactLabel)
                                                   : (modelData.label ? String(modelData.label) : String(modelData.id))
                                             color: root.secondaryInk
-                                            font.pixelSize: 10
+                                            font.pixelSize: root.fontCompactSize
+                                            font.family: root.themeFontFamily
                                             elide: Text.ElideRight
                                             Accessible.name: modelData.label ? String(modelData.label) : ""
                                             Accessible.description: root.obsDetail(modelData)
@@ -1289,7 +1316,8 @@ Rectangle {
                                                 objectName: "DevicePanelIndicatorState_" + modelData.id
                                                 text: root.indicatorWord(modelData)
                                                 color: root.secondaryInk
-                                                font.pixelSize: 10
+                                                font.pixelSize: root.fontCompactSize
+                                                font.family: root.themeFontFamily
                                                 font.bold: modelData.quality !== "unknown"
                                                 Accessible.name: modelData.label ? String(modelData.label) : ""
                                                 Accessible.description: root.obsDetail(modelData)
@@ -1315,8 +1343,8 @@ Rectangle {
                 id: scopeCard
                 objectName: "DevicePanelScopes"
                 color: root.surface
-                radius: 10
-                border.width: 1
+                radius: root.treeFrameRadius
+                border.width: root.treeFrameBorderWidth
                 border.color: root.borderInk
                 Layout.fillWidth: true
                 Layout.fillHeight: true
@@ -1347,8 +1375,9 @@ Rectangle {
                                 padding: 6
                                 contentItem: Label {
                                     text: scopeTabButton.text
-                                    color: scopeTabButton.checked ? root.focusInk : root.ink
-                                    font.pixelSize: 12
+                                    color: scopeTabButton.checked ? root.selectionAccentInk : root.ink
+                                    font.pixelSize: root.fontBodySize
+                                    font.family: root.themeFontFamily
                                     font.bold: scopeTabButton.checked
                                     horizontalAlignment: Text.AlignHCenter
                                 }
@@ -1358,7 +1387,7 @@ Rectangle {
                                         anchors.bottom: parent.bottom
                                         width: parent.width
                                         height: 2
-                                        color: root.focusInk
+                                        color: root.selectionAccentInk
                                     }
                                 }
                             }
@@ -1404,7 +1433,8 @@ Rectangle {
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: qsTr("Feature")
                                 color: root.ink
-                                font.pixelSize: 12
+                                font.pixelSize: root.fontBodySize
+                                font.family: root.themeFontFamily
                                 font.bold: true
                             }
 
@@ -1413,7 +1443,8 @@ Rectangle {
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: qsTr("Value")
                                 color: root.ink
-                                font.pixelSize: 12
+                                font.pixelSize: root.fontBodySize
+                                font.family: root.themeFontFamily
                                 font.bold: true
                             }
 
@@ -1457,7 +1488,8 @@ Rectangle {
                             y: 12
                             text: qsTr("No parameter scopes are published for this connection.")
                             color: root.secondaryInk
-                            font.pixelSize: 12
+                            font.pixelSize: root.fontBodySize
+                            font.family: root.themeFontFamily
                         }
                     }
 
@@ -1518,7 +1550,7 @@ Rectangle {
                                 Item {
                                     visible: rowItem.isCategory
                                     x: root.textX(rowItem.modelData.depth) - 30
-                                    width: 20
+                                    width: root.disclosureIconSize
                                     anchors.verticalCenter: parent.verticalCenter
                                     height: 26
 
@@ -1547,7 +1579,8 @@ Rectangle {
                                     anchors.verticalCenter: parent.verticalCenter
                                     text: rowItem.modelData.label
                                     color: root.ink
-                                    font.pixelSize: 12
+                                    font.pixelSize: root.fontBodySize
+                                    font.family: root.themeFontFamily
                                     elide: Text.ElideRight
                                     Accessible.name: rowItem.isCategory
                                         ? String(rowItem.modelData.label)
@@ -1604,7 +1637,7 @@ Rectangle {
                                         anchors.left: parent.left
                                         anchors.verticalCenter: parent.verticalCenter
                                         width: 84
-                                        height: 24
+                                        height: root.fieldBoxHeight
                                         padding: 0
                                         property var pressToken: undefined
                                         property bool pressCaptured: false
@@ -1615,7 +1648,7 @@ Rectangle {
                                         palette.windowText: root.ink
                                         palette.base: root.surface
                                         palette.text: root.ink
-                                        palette.highlight: sysPalette.highlight
+                                        palette.highlight: root.selectionInk
                                         enabled: rowItem.rowEntry
                                                  && rowItem.rowEntry.available === true
                                                  && rowItem.rowEntry.executable === true
@@ -1626,14 +1659,15 @@ Rectangle {
                                             && root.disabledReasonFor(rowItem.rowEntry).length > 0
                                         ToolTip.text: root.disabledReasonFor(rowItem.rowEntry)
                                         background: Rectangle {
-                                            color: commandButton.enabled ? root.surface : "#f7f7f7"
-                                            radius: 8
-                                            border.width: 1
+                                            color: commandButton.enabled ? root.surface : root.disabledSurfaceInk
+                                            radius: root.controlRadius
+                                            border.width: root.controlBorderWidth
                                             border.color: (commandButton.visualFocus)
                                                 ? root.focusInk
-                                                : (commandButton.hovered ? root.hoverInk : root.borderInk)
+                                                : (commandButton.hovered ? root.hoverInk : root.controlBorderInk)
                                         }
-                                        font.pixelSize: 12
+                                        font.pixelSize: root.fontBodySize
+                                        font.family: root.themeFontFamily
                                         font.bold: true
                                         onPressed: {
                                             commandButton.pressToken = rowItem.rowEntry
@@ -1743,8 +1777,8 @@ Rectangle {
 
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: 7
-                            anchors.rightMargin: 7
+                            anchors.leftMargin: root.searchInsetX
+                            anchors.rightMargin: root.searchInsetX + 7
                             spacing: 6
 
                             TextField {
@@ -1756,9 +1790,12 @@ Rectangle {
                                 palette.base: root.surface
                                 palette.text: root.ink
                                 palette.windowText: root.ink
-                                palette.highlight: sysPalette.highlight
-                                palette.highlightedText: sysPalette.highlightedText
+                                palette.highlight: root.selectionInk
+                                palette.highlightedText: root.ink
                                 color: root.ink
+                                font.pixelSize: root.fontBodySize
+                                font.family: root.themeFontFamily
+                                verticalAlignment: Text.AlignVCenter
                                 placeholderText: qsTr("Search features")
                                 placeholderTextColor: root.secondaryInk
                                 selectByMouse: true
@@ -1815,7 +1852,8 @@ Rectangle {
                                       ? root.matchCount + "/" + root.totalCount
                                       : qsTr("No results")
                                 color: root.secondaryInk
-                                font.pixelSize: 10
+                                font.pixelSize: root.fontCompactSize
+                                font.family: root.themeFontFamily
                                 Accessible.name: qsTr("Matching items")
                                 Accessible.description: qsTr("%1 of %2 items match")
                                     .arg(root.matchCount).arg(root.totalCount)
@@ -1854,8 +1892,8 @@ Rectangle {
             id: statusStrip
             objectName: "DevicePanelStatusBar"
             Layout.fillWidth: true
-            Layout.preferredHeight: 32
-            Layout.maximumHeight: 32
+            Layout.preferredHeight: 39
+            Layout.maximumHeight: 39
 
             Rectangle {
                 width: parent.width
@@ -1867,9 +1905,9 @@ Rectangle {
                 anchors.fill: parent
                 anchors.leftMargin: 8
                 anchors.rightMargin: 12
-                anchors.topMargin: 3
+                anchors.topMargin: 4
                 anchors.bottomMargin: 3
-                spacing: 8
+                spacing: root.spaceRow
 
                 Item {
                     Layout.fillWidth: true
@@ -1885,11 +1923,11 @@ Rectangle {
                     ToolTip.text: root.countersTip
 
                     contentItem: RowLayout {
-                        spacing: 8
+                        spacing: root.spaceRow
 
                         RowLayout {
                             visible: root.showDelivered
-                            spacing: 4
+                            spacing: root.spaceTight
 
                             Rectangle {
                                 width: 6
@@ -1901,7 +1939,7 @@ Rectangle {
                             Label {
                                 text: root.localeNumber(root.deliveredCount)
                                 color: root.ink
-                                font.pixelSize: 11
+                                font.pixelSize: root.fontCaptionSize
                                 font.family: "JetBrains Mono"
                                 Layout.alignment: Qt.AlignVCenter
                             }
@@ -1909,7 +1947,7 @@ Rectangle {
 
                         RowLayout {
                             visible: root.showDropped
-                            spacing: 4
+                            spacing: root.spaceTight
 
                             Rectangle {
                                 width: 6
@@ -1921,7 +1959,7 @@ Rectangle {
                             Label {
                                 text: root.localeNumber(root.dropsCount)
                                 color: root.ink
-                                font.pixelSize: 11
+                                font.pixelSize: root.fontCaptionSize
                                 font.family: "JetBrains Mono"
                                 Layout.alignment: Qt.AlignVCenter
                             }
@@ -1929,7 +1967,7 @@ Rectangle {
 
                         RowLayout {
                             visible: root.showFailed
-                            spacing: 4
+                            spacing: root.spaceTight
 
                             Rectangle {
                                 width: 6
@@ -1942,7 +1980,7 @@ Rectangle {
                                 visible: root.showFailedText
                                 text: root.localeNumber(root.failedCount)
                                 color: root.ink
-                                font.pixelSize: 11
+                                font.pixelSize: root.fontCaptionSize
                                 font.family: "JetBrains Mono"
                                 Layout.alignment: Qt.AlignVCenter
                             }

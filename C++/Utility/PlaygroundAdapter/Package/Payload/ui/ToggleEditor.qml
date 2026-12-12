@@ -19,14 +19,16 @@ Item {
     property string paramName: ""
     property string paramLabel: ""
 
-    readonly property color focusInk: "#15487f"
-
-    SystemPalette {
-        id: sysPalette
-    }
+    property var themeNow: devicePanel.theme ? devicePanel.theme : ({ colors: {}, metrics: {} })
+    readonly property var themeColors: root.themeNow.colors ? root.themeNow.colors : ({})
+    readonly property var themeMetrics: root.themeNow.metrics ? root.themeNow.metrics : ({})
+    readonly property color focusInk: root.themeColors.focusBorder
+    readonly property real fieldBoxHeight: root.themeMetrics.FIELD_CONTENT_HEIGHT
+        + 2 * root.themeMetrics.CONTROL_BORDER_WIDTH
+    readonly property real controlBorderWidth: root.themeMetrics.CONTROL_BORDER_WIDTH
 
     implicitWidth: 36
-    implicitHeight: 24
+    implicitHeight: root.fieldBoxHeight
 
     property var entry: {
         devicePanel.parameters;
@@ -155,7 +157,7 @@ Item {
             anchors.fill: parent
             radius: 10
             color: "transparent"
-            border.width: 1
+            border.width: root.controlBorderWidth
             border.color: (switchFace.activeFocus && root.canEdit)
                           ? root.focusInk : "transparent"
         }

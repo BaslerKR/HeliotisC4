@@ -20,11 +20,12 @@ Item {
     property string paramName: ""
     property string paramLabel: ""
 
-    SystemPalette {
-        id: sysPalette
-    }
+    property var themeNow: devicePanel.theme ? devicePanel.theme : ({ colors: {}, metrics: {} })
+    readonly property var themeMetrics: root.themeNow.metrics ? root.themeNow.metrics : ({})
+    readonly property real fieldBoxHeight: root.themeMetrics.FIELD_CONTENT_HEIGHT
+        + 2 * root.themeMetrics.CONTROL_BORDER_WIDTH
 
-    implicitHeight: 24
+    implicitHeight: root.fieldBoxHeight
 
     property var entry: {
         devicePanel.parameters;

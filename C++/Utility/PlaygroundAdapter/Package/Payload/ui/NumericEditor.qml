@@ -23,17 +23,26 @@ Item {
     property string paramLabel: ""
     property bool integerMode: true
 
-    readonly property color ink: sysPalette.text
-    readonly property color borderInk: "#d9d9d8"
-    readonly property color hoverInk: "#8eafd1"
-    readonly property color focusInk: "#15487f"
-    readonly property color disabledInk: "#9b9b9a"
+    property var themeNow: devicePanel.theme ? devicePanel.theme : ({ colors: {}, metrics: {} })
+    readonly property var themeColors: root.themeNow.colors ? root.themeNow.colors : ({})
+    readonly property var themeMetrics: root.themeNow.metrics ? root.themeNow.metrics : ({})
+    readonly property string themeFontFamily: root.themeNow.fontFamily
+        ? String(root.themeNow.fontFamily) : ""
+    readonly property color ink: root.themeColors.text
+    readonly property color surface: root.themeColors.surface
+    readonly property color borderInk: root.themeColors.controlBorder
+    readonly property color hoverInk: root.themeColors.hoverBorder
+    readonly property color focusInk: root.themeColors.focusBorder
+    readonly property color disabledInk: root.themeColors.disabledText
+    readonly property color disabledSurfaceInk: root.themeColors.disabledSurface
+    readonly property color selectionInk: root.themeColors.selection
+    readonly property real controlBorderWidth: root.themeMetrics.CONTROL_BORDER_WIDTH
+    readonly property real controlRadius: root.themeMetrics.CONTROL_RADIUS
+    readonly property real fieldBoxHeight: root.themeMetrics.FIELD_CONTENT_HEIGHT
+        + 2 * root.themeMetrics.CONTROL_BORDER_WIDTH
+    readonly property real fontBodySize: root.themeMetrics.FONT_BODY
 
-    SystemPalette {
-        id: sysPalette
-    }
-
-    implicitHeight: 24
+    implicitHeight: root.fieldBoxHeight
 
     property var entry: {
         devicePanel.parameters;
@@ -219,30 +228,35 @@ Item {
     TextField {
         id: field
         anchors.fill: parent
-        palette.base: sysPalette.base
-        palette.text: sysPalette.text
-        palette.windowText: sysPalette.windowText
-        palette.highlight: sysPalette.highlight
-        palette.highlightedText: sysPalette.highlightedText
+        palette.base: root.surface
+        palette.text: root.ink
+        palette.windowText: root.ink
+        palette.highlight: root.selectionInk
+        palette.highlightedText: root.ink
         color: enabled ? root.ink : root.disabledInk
-        font.pixelSize: 12
+        font.pixelSize: root.fontBodySize
+        font.family: root.themeFontFamily
         verticalAlignment: Text.AlignVCenter
         text: root.editing ? root.draftText : root.displayText
         enabled: root.canEdit
         selectByMouse: true
-        rightPadding: root.showArrows ? 22 : 8
+        leftPadding: root.themeMetrics.FIELD_TEXT_INSET + root.controlBorderWidth
+        rightPadding: root.showArrows
+            ? root.themeMetrics.SPIN_BUTTON_WIDTH + root.themeMetrics.FIELD_TEXT_INSET
+              + root.controlBorderWidth
+            : root.themeMetrics.FIELD_TEXT_INSET + root.controlBorderWidth
         Accessible.name: root.paramLabel
         Accessible.description: root.disabledReasonText
         ToolTip.visible: hovered && root.disabledReasonText.length > 0
         ToolTip.text: root.disabledReasonText
 
         background: Rectangle {
-            color: field.enabled ? sysPalette.base : "#f7f7f7"
-            radius: 8
+            color: field.enabled ? root.surface : root.disabledSurfaceInk
+            radius: root.controlRadius
             border.color: !field.enabled ? root.borderInk
                 : (field.visualFocus ? root.focusInk
                                      : (field.hovered ? root.hoverInk : root.borderInk))
-            border.width: 1
+            border.width: root.controlBorderWidth
         }
 
         onTextEdited: {
@@ -295,16 +309,16 @@ Item {
 
         Button {
             id: upButton
-            width: 16
-            height: 12
+            width: root.themeMetrics.SPIN_BUTTON_WIDTH
+            height: root.fieldBoxHeight / 2
             enabled: root.canEdit
             focusPolicy: Qt.NoFocus
             Accessible.name: root.paramLabel
             background: Item {}
             Image {
                 anchors.centerIn: parent
-                width: 4
-                height: 2
+                width: root.themeMetrics.INDICATOR_WIDTH
+                height: root.themeMetrics.INDICATOR_HEIGHT
                 source: !upButton.enabled ? "assets/chevron-up-disabled.svg"
                     : (upButton.down ? "assets/chevron-up-blue.svg"
                                      : (upButton.hovered ? "assets/chevron-up-hover.svg"
@@ -318,16 +332,16 @@ Item {
 
         Button {
             id: downButton
-            width: 16
-            height: 12
+            width: root.themeMetrics.SPIN_BUTTON_WIDTH
+            height: root.fieldBoxHeight / 2
             enabled: root.canEdit
             focusPolicy: Qt.NoFocus
             Accessible.name: root.paramLabel
             background: Item {}
             Image {
                 anchors.centerIn: parent
-                width: 4
-                height: 2
+                width: root.themeMetrics.INDICATOR_WIDTH
+                height: root.themeMetrics.INDICATOR_HEIGHT
                 source: !downButton.enabled ? "assets/chevron-down-disabled.svg"
                     : (downButton.down ? "assets/chevron-down-blue.svg"
                                        : (downButton.hovered ? "assets/chevron-down-hover.svg"
