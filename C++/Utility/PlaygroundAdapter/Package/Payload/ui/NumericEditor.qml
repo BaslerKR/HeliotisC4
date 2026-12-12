@@ -240,11 +240,11 @@ Item {
         text: root.editing ? root.draftText : root.displayText
         enabled: root.canEdit
         selectByMouse: true
-        leftPadding: root.themeMetrics.FIELD_TEXT_INSET + root.controlBorderWidth
+        leftPadding: root.themeMetrics.FIELD_TEXT_INSET + 2 * root.controlBorderWidth
         rightPadding: root.showArrows
             ? root.themeMetrics.SPIN_BUTTON_WIDTH + root.themeMetrics.FIELD_TEXT_INSET
               + root.controlBorderWidth
-            : root.themeMetrics.FIELD_TEXT_INSET + root.controlBorderWidth
+            : root.themeMetrics.FIELD_TEXT_INSET + 2 * root.controlBorderWidth
         Accessible.name: root.paramLabel
         Accessible.description: root.disabledReasonText
         ToolTip.visible: hovered && root.disabledReasonText.length > 0

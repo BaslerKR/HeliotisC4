@@ -21,6 +21,7 @@ ComboBox {
     readonly property color focusInk: control.themeColors.focusBorder
     readonly property color selectionInk: control.themeColors.selection
     readonly property color disabledSurfaceInk: control.themeColors.disabledSurface
+    readonly property color disabledInk: control.themeColors.disabledText
     readonly property real controlBorderWidth: control.themeMetrics.CONTROL_BORDER_WIDTH
     readonly property real controlRadius: control.themeMetrics.CONTROL_RADIUS
     readonly property real fieldBoxHeight: control.themeMetrics.FIELD_CONTENT_HEIGHT
@@ -29,7 +30,8 @@ ComboBox {
     implicitHeight: control.fieldBoxHeight
     font.pixelSize: control.themeMetrics.FONT_BODY
     font.family: control.themeNow.fontFamily ? String(control.themeNow.fontFamily) : ""
-    leftPadding: control.themeMetrics.FIELD_PADDING_X + control.controlBorderWidth
+    leftPadding: control.themeMetrics.FIELD_TEXT_INSET + 2 * control.controlBorderWidth
+    rightPadding: 14
     palette.button: control.surface
     palette.buttonText: control.ink
     palette.base: control.surface
@@ -51,6 +53,15 @@ ComboBox {
                        ? control.focusInk
                        : (control.hovered ? control.hoverInk : control.borderInk))
         border.width: control.controlBorderWidth
+    }
+
+    contentItem: Text {
+        text: control.displayText
+        font: control.font
+        color: control.enabled ? control.ink : control.disabledInk
+        elide: Text.ElideRight
+        horizontalAlignment: Text.AlignLeft
+        verticalAlignment: Text.AlignVCenter
     }
 
     indicator: Image {

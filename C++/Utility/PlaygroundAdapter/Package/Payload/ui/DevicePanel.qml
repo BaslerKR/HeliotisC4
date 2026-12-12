@@ -840,7 +840,7 @@ Rectangle {
             Layout.leftMargin: 8
             Layout.rightMargin: 8
             Layout.topMargin: 12
-            Layout.bottomMargin: 12
+            Layout.bottomMargin: 13
             spacing: root.spaceRow
 
             Label {
@@ -848,7 +848,7 @@ Rectangle {
                 text: root.controlsNow && root.controlsNow.package
                       ? String(root.controlsNow.package) : qsTr("Heliotis C4")
                 color: root.ink
-                font.pixelSize: root.fontTitleSize
+                font.pixelSize: root.fontBodySize
                 font.family: root.themeFontFamily
                 font.bold: true
                 verticalAlignment: Text.AlignVCenter
@@ -875,7 +875,6 @@ Rectangle {
                     ToolTip.visible: hovered && currentText !== ""
                     ToolTip.text: currentText
                     Layout.fillWidth: true
-                    Layout.leftMargin: 4
                     Layout.alignment: Qt.AlignVCenter
 
                     onActivated: function (index) {
@@ -1275,7 +1274,7 @@ Rectangle {
                                 Item {
                                     objectName: "DevicePanelIndicator_" + modelData.id
                                     Layout.fillWidth: true
-                                    implicitHeight: 35
+                                    implicitHeight: 34.5
 
                                     ColumnLayout {
                                         anchors.fill: parent
@@ -1405,7 +1404,7 @@ Rectangle {
                     Item {
                         id: headerRow
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 25
+                        Layout.preferredHeight: 26
 
                         Rectangle {
                             anchors.left: parent.left
@@ -1417,7 +1416,7 @@ Rectangle {
                             anchors.topMargin: 4
                             radius: 9
                             color: root.surface
-                            border.width: 1
+                            border.width: root.treeFrameBorderWidth
                             border.color: root.borderInk
 
                             Rectangle {
@@ -1429,7 +1428,7 @@ Rectangle {
                             }
 
                             Label {
-                                x: 8
+                                x: 7
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: qsTr("Feature")
                                 color: root.ink
@@ -1549,7 +1548,7 @@ Rectangle {
 
                                 Item {
                                     visible: rowItem.isCategory
-                                    x: root.textX(rowItem.modelData.depth) - 30
+                                    x: root.textX(rowItem.modelData.depth) - 28
                                     width: root.disclosureIconSize
                                     anchors.verticalCenter: parent.verticalCenter
                                     height: 26
@@ -1626,7 +1625,7 @@ Rectangle {
                                 Item {
                                     visible: !rowItem.isCategory
                                     x: root.columnSplitX()
-                                    width: Math.max(0, scopeCard.width - root.columnSplitX() - 11)
+                                    width: Math.max(0, scopeCard.width - root.columnSplitX() - 10)
                                     height: 26
                                     anchors.verticalCenter: parent.verticalCenter
 
@@ -1778,7 +1777,7 @@ Rectangle {
                         RowLayout {
                             anchors.fill: parent
                             anchors.leftMargin: root.searchInsetX
-                            anchors.rightMargin: root.searchInsetX + 7
+                            anchors.rightMargin: root.searchInsetX + 8
                             spacing: 6
 
                             TextField {
@@ -1797,7 +1796,7 @@ Rectangle {
                                 font.family: root.themeFontFamily
                                 verticalAlignment: Text.AlignVCenter
                                 placeholderText: qsTr("Search features")
-                                placeholderTextColor: root.secondaryInk
+                                placeholderTextColor: root.disabledInk
                                 selectByMouse: true
                                 background: Item {}
                                 Accessible.name: qsTr("Search features")
@@ -1868,6 +1867,7 @@ Rectangle {
                                 Layout.preferredWidth: 20
                                 Layout.preferredHeight: 20
                                 Layout.alignment: Qt.AlignVCenter
+                                Layout.topMargin: -1
                                 padding: 0
                                 background: Item {}
                                 text: favoritesButton.checked ? "★" : "☆"
