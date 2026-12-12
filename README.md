@@ -7,7 +7,7 @@ HeliotisC4 is a C++17 device-runtime module for Heliotis heliInspect H8 systems 
 - `HeliotisC4::Core` provides SDK-neutral frame and feature contracts.
 - `HELIOTISC4_ENABLE_SDK=ON` adds the Windows or Linux x64 C4Utility implementation.
 - `HELIOTISC4_BUILD_TESTS=ON` builds the standalone contract and SDK-layout tests.
-- The Playground package is widget-free: it links the widget-free runtime contract and Qt Core/Concurrent only, with no Qt Widgets, Resources widget/dialog library or OpenGL dependency.
+- The Playground package's C++ is widget-free: it links the widget-free runtime contract and Qt Core/Concurrent only, with no Qt Widgets, Resources widget/dialog library or OpenGL dependency. Device presentation is the plugin-owned full-panel QML in `C++/Utility/PlaygroundAdapter/Package/Payload/ui/` (contract 2), staged through `PLAYGROUND_PLUGIN_PACKAGE_PAYLOAD_DIR`; the host native panel remains the fallback for prompts, faults and in-progress operations.
 - An optional Playground adapter (`HELIOTISC4_BUILD_PLAYGROUND_ADAPTER=ON`) can be enabled only when the neutral GraphicsEngine contract target is available; it does not require the visualization renderer. Consumers that want owned frames include `Utility/PlaygroundAdapter/HeliotisGraphicsFrameStream.h` and link `HeliotisC4::PlaygroundAdapter`; conversion stays in `HeliotisC4GraphicsFrameAdapter`. The stream header uses the SDK-neutral frame contract and does not include C4Utility headers.
 - An optional Playground device plugin (`HELIOTISC4_BUILD_PLAYGROUND_PLUGIN=ON`) is a separate MODULE. Enable it only when `Playground::DeviceRuntimeContract`, the adapter, and the C4Utility SDK are available. Package identity lives in `C++/Utility/PlaygroundAdapter/Package/Package.cmake` as quoted `set(PLAYGROUND_PLUGIN_* ...)` assignments; the MODULE must set `PLAYGROUND_PLUGIN_PACKAGE` and include `DeviceRuntime/Contract/DeviceRuntime.h`. The host emits `plugin.json` from that identity plus `DeviceRuntime.h`.
 
@@ -24,7 +24,7 @@ add_subdirectory(path/to/HeliotisC4 HeliotisC4-build)
 target_link_libraries(consumer PRIVATE HeliotisC4::Core)
 ```
 
-No Qt widget library is built or shipped. Device discovery, acquisition, parameters and diagnostics are driven through the session and its contracts; the Host device panel owns all presentation.
+No Qt widget library is built or shipped. Device discovery, acquisition, parameters and diagnostics are driven through the session and its contracts. Presentation is the plugin-owned QML full panel described above; it renders only bridge values (controls, observations, actions and parameters) and sends intents back through the same bridge, with no device state of its own.
 
 The SDK-enabled implementation resolves the vendor package on Windows x64 (`c4hdl/win64-x64`) and Linux x64 (`c4hdl/linux64-x64`). Other operating systems are not established. The SDK-neutral frame contract and tests can build without the SDK.
 
@@ -85,3 +85,7 @@ snapshots and deltas. The session keeps acquisition-error routing, the
 reconnect-required latch and periodic diagnostics sampling without a view. Existing widget favourites are dropped; the Host panel uses its package-level
 `Plugins/heliotis-c4/Favorites` namespace.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#application-control-boundary).
+
+## Full-panel QML
+
+`Package.cmake` declares `PLAYGROUND_PLUGIN_FULL_PANEL_ENTRY "ui/DevicePanel.qml"` and the plugin target sets `PLAYGROUND_PLUGIN_PACKAGE_PAYLOAD_DIR` to `Package/Payload`, so the SDK package staging merges `ui/` (panel, editors and copied glyph assets) into the package root. The panel ports the approved #884 V3 layout: compact title and target selector, re-discover/connect/single/live glyphs, the separator, stage-init and light glyphs, thermometer/position telemetry with the compact status indicators, the category feature tree with search and favorites, and the bottom counters. It uses only `QtQuick`, `QtQuick.Controls.Basic` and `QtQuick.Layouts`, and only the public `devicePanel` bridge.
