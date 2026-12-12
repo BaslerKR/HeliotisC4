@@ -132,7 +132,7 @@ Item {
         id: switchFace
         width: 36
         height: 20
-        x: 0
+        x: 2
         anchors.verticalCenter: parent.verticalCenter
         activeFocusOnTab: true
         Accessible.role: Accessible.CheckBox

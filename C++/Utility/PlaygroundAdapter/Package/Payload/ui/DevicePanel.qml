@@ -707,12 +707,26 @@ Rectangle {
         root.setFavorite(item.scope, item.name, !(entry && entry.favorite === true));
     }
 
-    function splitX() {
-        return 9 + (scopeCard.width - 8) * 0.6;
+    // Feature/Value column boundary relative to the card's left edge.
+    // The native tree starts at a 6:4 split; once the user drags the
+    // header divider, featureSplitRatio keeps that proportion on resize.
+    property real featureSplitRatio: -1
+
+    function columnSplitX() {
+        var viewport = scopeCard.width - 8;
+        if (root.featureSplitRatio >= 0)
+            return 4 + root.featureSplitRatio * viewport;
+        return 9 + viewport * 0.6;
+    }
+
+    // Header section boundary: 6 DIP left of the editor column edge,
+    // and only the header strip carries this vertical line.
+    function headerSplitX() {
+        return root.columnSplitX() - 6;
     }
 
     function textX(depth) {
-        return 32 + depth * 18;
+        return 31 + depth * 18;
     }
 
     onParametersNowChanged: {
@@ -814,8 +828,10 @@ Rectangle {
                 color: root.ink
                 font.pixelSize: 13
                 font.bold: true
+                verticalAlignment: Text.AlignVCenter
                 Accessible.name: text
                 Layout.fillWidth: true
+                Layout.preferredHeight: 24
             }
 
             RowLayout {
@@ -1232,7 +1248,7 @@ Rectangle {
                                 Item {
                                     objectName: "DevicePanelIndicator_" + modelData.id
                                     Layout.fillWidth: true
-                                    implicitHeight: 37
+                                    implicitHeight: 36
 
                                     ColumnLayout {
                                         anchors.fill: parent
@@ -1359,16 +1375,16 @@ Rectangle {
                     Item {
                         id: headerRow
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 29
+                        Layout.preferredHeight: 25
 
                         Rectangle {
                             anchors.left: parent.left
                             anchors.right: parent.right
                             anchors.top: parent.top
                             anchors.bottom: parent.bottom
-                            anchors.leftMargin: 3
-                            anchors.rightMargin: 3
-                            anchors.topMargin: 3
+                            anchors.leftMargin: 4
+                            anchors.rightMargin: 4
+                            anchors.topMargin: 4
                             radius: 9
                             color: root.surface
                             border.width: 1
@@ -1376,14 +1392,14 @@ Rectangle {
 
                             Rectangle {
                                 width: 1
-                                x: root.splitX() - 3
+                                x: root.headerSplitX() - 4
                                 anchors.top: parent.top
                                 anchors.bottom: parent.bottom
                                 color: root.borderInk
                             }
 
                             Label {
-                                x: 9
+                                x: 8
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: qsTr("Feature")
                                 color: root.ink
@@ -1392,12 +1408,36 @@ Rectangle {
                             }
 
                             Label {
-                                x: root.splitX() - 3 + 6
+                                x: root.headerSplitX() - 4 + 8
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: qsTr("Value")
                                 color: root.ink
                                 font.pixelSize: 12
                                 font.bold: true
+                            }
+
+                            MouseArea {
+                                x: root.headerSplitX() - 4 - 6
+                                width: 12
+                                anchors.top: parent.top
+                                anchors.bottom: parent.bottom
+                                cursorShape: Qt.SizeHorCursor
+                                property real pressX: 0
+                                property real pressSplit: 0
+                                onPressed: function (mouse) {
+                                    pressX = mouse.x;
+                                    pressSplit = root.columnSplitX();
+                                }
+                                onPositionChanged: function (mouse) {
+                                    if (pressed) {
+                                        var viewport = scopeCard.width - 8;
+                                        var split = Math.max(74, Math.min(
+                                            scopeCard.width - 74,
+                                            pressSplit + (mouse.x - pressX)));
+                                        root.featureSplitRatio = (split - 4) / viewport;
+                                    }
+                                }
+                                onDoubleClicked: root.featureSplitRatio = -1
                             }
                         }
                     }
@@ -1416,28 +1456,15 @@ Rectangle {
                         }
                     }
 
-                    Item {
+                    ListView {
+                        id: featureList
                         visible: root.scopeNames.length > 0
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-
-                        Rectangle {
-                            width: 1
-                            x: root.splitX()
-                            anchors.top: parent.top
-                            anchors.bottom: parent.bottom
-                            color: root.borderInk
-                            z: 0
-                        }
-
-                        ListView {
-                            id: featureList
-                            anchors.fill: parent
-                            z: 1
-                            clip: true
-                            model: root.flatRows
-                            currentIndex: -1
-                            boundsBehavior: Flickable.StopAtBounds
+                        clip: true
+                        model: root.flatRows
+                        currentIndex: -1
+                        boundsBehavior: Flickable.StopAtBounds
                         ScrollBar.vertical: ScrollBar {
                             policy: ScrollBar.AsNeeded
                             palette.window: root.surface
@@ -1498,20 +1525,22 @@ Rectangle {
                                         onPaint: {
                                             var ctx = getContext("2d");
                                             ctx.reset();
-                                            ctx.fillStyle = root.ink;
+                                            ctx.strokeStyle = root.ink;
+                                            ctx.lineWidth = 1.5;
+                                            ctx.lineCap = "round";
+                                            ctx.lineJoin = "round";
                                             ctx.beginPath();
                                             if (root.collapsedCategories[rowItem.modelData.pathKey] === true
                                                     && !root.filtering) {
-                                                ctx.moveTo(2, 1);
-                                                ctx.lineTo(9, 5);
-                                                ctx.lineTo(2, 9);
+                                                ctx.moveTo(3, 1);
+                                                ctx.lineTo(8, 5);
+                                                ctx.lineTo(3, 9);
                                             } else {
-                                                ctx.moveTo(1, 2);
-                                                ctx.lineTo(9, 2);
-                                                ctx.lineTo(5, 9);
+                                                ctx.moveTo(1, 3);
+                                                ctx.lineTo(5, 8);
+                                                ctx.lineTo(9, 3);
                                             }
-                                            ctx.closePath();
-                                            ctx.fill();
+                                            ctx.stroke();
                                         }
                                         Connections {
                                             target: root
@@ -1532,7 +1561,7 @@ Rectangle {
 
                                 Label {
                                     x: root.textX(rowItem.modelData.depth)
-                                    width: Math.max(0, root.splitX() - x
+                                    width: Math.max(0, root.columnSplitX() - x
                                                    - (rowItem.isCategory ? 0 : 26))
                                     anchors.verticalCenter: parent.verticalCenter
                                     text: rowItem.modelData.label
@@ -1556,7 +1585,7 @@ Rectangle {
                                     id: rowStar
                                     visible: !rowItem.isCategory
                                              && (rowItem.isFavorite || rowHover.hovered)
-                                    x: root.splitX() - 23
+                                    x: root.columnSplitX() - 23
                                     anchors.verticalCenter: parent.verticalCenter
                                     width: 20
                                     height: 20
@@ -1582,8 +1611,8 @@ Rectangle {
 
                                 Item {
                                     visible: !rowItem.isCategory
-                                    x: root.splitX()
-                                    width: Math.max(0, scopeCard.width - root.splitX() - 11)
+                                    x: root.columnSplitX()
+                                    width: Math.max(0, scopeCard.width - root.columnSplitX() - 11)
                                     height: 26
                                     anchors.verticalCenter: parent.verticalCenter
 
@@ -1616,7 +1645,7 @@ Rectangle {
                                             && root.disabledReasonFor(rowItem.rowEntry).length > 0
                                         ToolTip.text: root.disabledReasonFor(rowItem.rowEntry)
                                         background: Rectangle {
-                                            color: root.surface
+                                            color: commandButton.enabled ? root.surface : "#f7f7f7"
                                             radius: 8
                                             border.width: 1
                                             border.color: (commandButton.visualFocus)
@@ -1655,10 +1684,8 @@ Rectangle {
                                     Loader {
                                         id: editorLoader
                                         anchors.fill: parent
-                                        anchors.leftMargin: 1
-                                        anchors.rightMargin: 3
-                                        anchors.topMargin: 1
-                                        anchors.bottomMargin: 1
+                                        anchors.topMargin: 0
+                                        anchors.bottomMargin: 2
                                         active: !rowItem.isCategory
                                                 && rowItem.modelData.editor !== "command"
                                                 && rowItem.modelData.editor !== ""
@@ -1716,7 +1743,6 @@ Rectangle {
                                 }
                             }
                         }
-                    }
                     }
 
                     Rectangle {

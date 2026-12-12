@@ -131,6 +131,8 @@ Item {
         palette.highlight: sysPalette.highlight
         palette.highlightedText: sysPalette.highlightedText
         color: enabled ? root.ink : root.disabledInk
+        font.pixelSize: 12
+        verticalAlignment: Text.AlignVCenter
         text: root.editing ? root.draftText : root.displayText
         enabled: root.canEdit
         selectByMouse: true
@@ -140,7 +142,7 @@ Item {
         ToolTip.text: root.disabledReasonText
 
         background: Rectangle {
-            color: sysPalette.base
+            color: field.enabled ? sysPalette.base : "#f7f7f7"
             radius: 8
             border.color: !field.enabled ? root.borderInk
                 : (field.visualFocus ? root.focusInk
