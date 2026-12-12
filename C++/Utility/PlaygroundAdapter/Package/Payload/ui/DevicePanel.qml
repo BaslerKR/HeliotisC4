@@ -502,9 +502,10 @@ Rectangle {
             parentNode.children.push({
                 isRow: true,
                 name: names[i],
-                label: entry.label ? String(entry.label) : names[i],
+                label: entry && entry.label ? String(entry.label) : names[i],
                 path: path,
-                entry: entry
+                entry: entry,
+                children: []
             });
         }
 
@@ -523,7 +524,8 @@ Rectangle {
         // First pass: visibility and counts, mirroring the native filter.
         function analyze(node, ancestorText) {
             var ownText = node.isRow
-                ? (node.label + " " + node.name + " " + (node.entry.unit ? String(node.entry.unit) : ""))
+                ? (node.label + " " + node.name + " "
+                   + (node.entry && node.entry.unit ? String(node.entry.unit) : ""))
                 : node.label;
             var text = ancestorText === "" ? ownText : ancestorText + " " + ownText;
             var matches = ownMatch(ancestorText, ownText);
@@ -531,7 +533,8 @@ Rectangle {
             var matched = false;
             if (node.isRow) {
                 counted = true;
-                matched = matches && (!root.favoritesOnly || node.entry.favorite === true);
+                matched = matches && (!root.favoritesOnly
+                                      || (node.entry && node.entry.favorite === true));
             } else if (node !== treeRoot) {
                 counted = true;
                 matched = matches && !root.favoritesOnly;
@@ -542,9 +545,11 @@ Rectangle {
                     root.matchCount++;
             }
             var childVisible = false;
-            for (var c = 0; c < node.children.length; ++c) {
-                if (analyze(node.children[c], text))
-                    childVisible = true;
+            if (!node.isRow && node.children) {
+                for (var c = 0; c < node.children.length; ++c) {
+                    if (analyze(node.children[c], text))
+                        childVisible = true;
+                }
             }
             node._ownText = text;
             node._visible = !root.filtering || childVisible || matched;
@@ -566,7 +571,7 @@ Rectangle {
                         scope: scope,
                         name: child.name,
                         pathKey: JSON.stringify(child.path),
-                        kind: child.entry.kind ? String(child.entry.kind) : "string",
+                        kind: child.entry && child.entry.kind ? String(child.entry.kind) : "string",
                         editor: root.editorKindFor(child.entry)
                     });
                 } else {
@@ -589,12 +594,18 @@ Rectangle {
         }
         flatten(treeRoot, 0);
 
-        // Keep the existing model (and its delegates/editors) when the
-        // visible row sequence is unchanged; only a structural or filter
-        // change replaces it.
-        var newKeys = rows.map(function (r) { return r.nodeType + ":" + r.pathKey + "/" + r.name; }).join("|");
-        var oldKeys = root.flatRows.map(function (r) { return r.nodeType + ":" + r.pathKey + "/" + r.name; }).join("|");
-        if (newKeys !== oldKeys)
+        // Keep the existing model (and its delegates/editors) only when
+        // the visible structure is unchanged: scope, name, category path,
+        // kind, label and editor are all part of the comparison, so a
+        // scope or type change rebuilds instead of retaining editors
+        // bound to the previous row identity. Pure observation value
+        // changes are not structural and preserve the delegates.
+        function structuralKey(list) {
+            return JSON.stringify(list.map(function (r) {
+                return [r.nodeType, r.scope, r.name, r.pathKey, r.kind, r.label, r.editor];
+            }));
+        }
+        if (structuralKey(rows) !== structuralKey(root.flatRows))
             root.flatRows = rows;
     }
 
@@ -602,7 +613,7 @@ Rectangle {
         if (!item)
             return "";
         return item.nodeType === "category" ? "cat:" + item.pathKey
-                                           : "row:" + item.name;
+                                           : "row:" + item.scope + "/" + item.name;
     }
 
     function findRowIndex(key) {
@@ -1452,9 +1463,9 @@ Rectangle {
                                 id: rowItem
                                 required property var modelData
                                 required property int index
-                                readonly property bool isCategory: modelData.nodeType === "category"
+                                readonly property bool isCategory: rowItem.modelData.nodeType === "category"
                                 readonly property var rowEntry: rowItem.isCategory
-                                    ? null : root.entryFor(modelData.scope, modelData.name)
+                                    ? null : root.entryFor(rowItem.modelData.scope, rowItem.modelData.name)
                                 readonly property bool isFavorite: !rowItem.isCategory
                                     && rowItem.rowEntry && rowItem.rowEntry.favorite === true
                                 width: featureList.width
@@ -1474,7 +1485,7 @@ Rectangle {
 
                                 Item {
                                     visible: rowItem.isCategory
-                                    x: root.textX(modelData.depth) - 30
+                                    x: root.textX(rowItem.modelData.depth) - 30
                                     width: 20
                                     anchors.verticalCenter: parent.verticalCenter
                                     height: 26
