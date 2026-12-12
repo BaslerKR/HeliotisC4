@@ -2,11 +2,14 @@
 // 36x20 DIP switch artwork, copied into this package's assets.
 //
 // The press captures the rendered token and observed value; the release
-// inside the switch (or a keyboard activation) commits the opposite
-// value through devicePanel.write() with the captured token. The shown
-// state always comes from the bridge entry (no optimistic shadow state):
-// an invalid or unreadable value shows the mixed switch, and losing
-// writability between press and release cancels the commit.
+// inside the switch (or a keyboard/accessibility activation through the
+// same capture-check-commit path) commits the opposite value through
+// devicePanel.write() with the captured token. Without an observed
+// value nothing is captured or toggled, and key-repeat activations are
+// ignored while the key is held. The shown state always comes from the
+// bridge entry (no optimistic shadow state): an invalid or unreadable
+// value shows the mixed switch, and losing writability between press
+// and release cancels the commit.
 import QtQuick
 
 Item {
@@ -57,14 +60,20 @@ Item {
                 : qsTr("This feature is unavailable.");
         return reason;
     }
+    readonly property string stateText: root.hasValue
+        ? (root.isChecked ? qsTr("On") : qsTr("Off")) : qsTr("Unknown")
+    readonly property string accessibleDescription: root.disabledReasonText !== ""
+        ? root.stateText + "\n" + root.disabledReasonText : root.stateText
 
     property bool pressCaptured: false
     property var capturedToken: undefined
     property var capturedChecked: undefined
     property string capturedKind: ""
+    property bool activationHeld: false
+    property var lastActivationMsec: 0
 
     function capturePress() {
-        if (!root.canEdit)
+        if (!root.canEdit || !root.hasValue || root.pressCaptured)
             return;
         root.capturedToken = root.entry ? root.entry.token : undefined;
         root.capturedChecked = root.isChecked;
@@ -86,11 +95,26 @@ Item {
         var wasChecked = root.capturedChecked;
         var kind = root.capturedKind;
         root.clearPress();
-        if (!root.canEdit || token === undefined || wasChecked === undefined)
+        if (!root.canEdit || !root.hasValue || token === undefined || wasChecked === undefined)
             return;
         var desired = !wasChecked;
         devicePanel.write(root.scopeName, root.paramName, token,
                           kind === "integer" ? (desired ? 1 : 0) : desired);
+    }
+
+    // Keyboard and accessibility activation share the mouse path's
+    // capture-check-commit sequence. The timestamp guard dedupes
+    // assistive technologies that report both press and toggle actions
+    // for one activation.
+    function activateToggle() {
+        if (!root.canEdit || !root.hasValue)
+            return;
+        var now = Date.now();
+        if (now - root.lastActivationMsec < 250)
+            return;
+        root.lastActivationMsec = now;
+        root.capturePress();
+        root.commitToggle();
     }
 
     function isActivationKey(key) {
@@ -111,11 +135,13 @@ Item {
         x: 0
         anchors.verticalCenter: parent.verticalCenter
         activeFocusOnTab: true
-        Accessible.role: Accessible.Button
+        Accessible.role: Accessible.CheckBox
         Accessible.name: root.paramLabel
-        Accessible.description: root.disabledReasonText
-        Accessible.value: root.hasValue
-            ? (root.isChecked ? qsTr("On") : qsTr("Off")) : qsTr("Unknown")
+        Accessible.description: root.accessibleDescription
+        Accessible.checkable: true
+        Accessible.checked: root.hasValue && root.isChecked
+        Accessible.onPressAction: root.activateToggle()
+        Accessible.onToggleAction: root.activateToggle()
 
         Image {
             anchors.fill: parent
@@ -154,8 +180,16 @@ Item {
 
         Keys.onPressed: function (event) {
             if (root.isActivationKey(event.key) && root.canEdit) {
-                root.capturePress();
-                root.commitToggle();
+                if (!event.isAutoRepeat && !root.activationHeld) {
+                    root.activationHeld = true;
+                    root.activateToggle();
+                }
+                event.accepted = true;
+            }
+        }
+        Keys.onReleased: function (event) {
+            if (root.isActivationKey(event.key)) {
+                root.activationHeld = false;
                 event.accepted = true;
             }
         }
