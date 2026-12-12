@@ -1156,9 +1156,13 @@ Rectangle {
                                         font.pixelSize: 12
                                         Accessible.name: modelData.label ? String(modelData.label) : ""
                                         Accessible.description: root.obsDetail(modelData)
-                                        ToolTip.visible: hovered
+                                        ToolTip.visible: telemetryValueHover.hovered
                                         ToolTip.text: root.obsDetail(modelData)
                                         Layout.alignment: Qt.AlignVCenter
+
+                                        HoverHandler {
+                                            id: telemetryValueHover
+                                        }
                                     }
                                 }
                             }
@@ -1174,9 +1178,13 @@ Rectangle {
                                 font.pixelSize: 10
                                 Accessible.name: qsTr("Sample age")
                                 Accessible.description: root.ageInfo().tip
-                                ToolTip.visible: hovered
+                                ToolTip.visible: ageHover.hovered
                                 ToolTip.text: root.ageInfo().tip
                                 Layout.alignment: Qt.AlignVCenter
+
+                                HoverHandler {
+                                    id: ageHover
+                                }
                             }
                         }
                     }
@@ -1257,10 +1265,14 @@ Rectangle {
                                                 font.bold: modelData.quality !== "unknown"
                                                 Accessible.name: modelData.label ? String(modelData.label) : ""
                                                 Accessible.description: root.obsDetail(modelData)
-                                                ToolTip.visible: hovered
+                                                ToolTip.visible: indicatorStateHover.hovered
                                                 ToolTip.text: root.obsDetail(modelData)
                                                 Layout.fillWidth: true
                                                 Layout.alignment: Qt.AlignVCenter
+
+                                                HoverHandler {
+                                                    id: indicatorStateHover
+                                                }
                                             }
                                         }
                                     }
@@ -1393,24 +1405,28 @@ Rectangle {
                         }
                     }
 
-                    ListView {
-                        id: featureList
+                    Item {
                         visible: root.scopeNames.length > 0
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        clip: true
-                        model: root.flatRows
-                        currentIndex: -1
-                        boundsBehavior: Flickable.StopAtBounds
-                        background: Component {
-                            Rectangle {
-                                width: 1
-                                x: root.splitX()
-                                anchors.top: parent.top
-                                anchors.bottom: parent.bottom
-                                color: root.borderInk
-                            }
+
+                        Rectangle {
+                            width: 1
+                            x: root.splitX()
+                            anchors.top: parent.top
+                            anchors.bottom: parent.bottom
+                            color: root.borderInk
+                            z: 0
                         }
+
+                        ListView {
+                            id: featureList
+                            anchors.fill: parent
+                            z: 1
+                            clip: true
+                            model: root.flatRows
+                            currentIndex: -1
+                            boundsBehavior: Flickable.StopAtBounds
                         ScrollBar.vertical: ScrollBar {
                             policy: ScrollBar.AsNeeded
                             palette.window: root.surface
@@ -1519,7 +1535,7 @@ Rectangle {
                                            : String(rowItem.modelData.name))
                                     Accessible.description: rowItem.isCategory
                                         ? "" : root.disabledReasonFor(rowItem.rowEntry)
-                                    ToolTip.visible: hovered && !rowItem.isCategory
+                                    ToolTip.visible: rowHover.hovered && !rowItem.isCategory
                                         && root.disabledReasonFor(rowItem.rowEntry).length > 0
                                     ToolTip.text: rowItem.isCategory
                                         ? "" : root.disabledReasonFor(rowItem.rowEntry)
@@ -1689,6 +1705,7 @@ Rectangle {
                                 }
                             }
                         }
+                    }
                     }
 
                     Rectangle {
