@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Compose the full device panel from the Host `Playground.DevicePanel` `SinglePanel` instead of the package-local V3 panel copy: delete the local editor/glyph control copies and unused glyph assets, read theme from `Playground.UI` instead of the bridge `theme` copy, and keep only the outlined observation section as package-owned panel content. Stage Init and the Light switch render through the generic declared-actions row with the package glyphs supplied by the Host; panel behavior and the pending physical H8 acceptance are unchanged.
+
 - Add the motion-only `heliotis-c4.stage-init` toolbar action (explicit confirm, no profile reset, not cancellable) beside the unchanged full-profile `heliotis-c4.init`, and the `heliotis-c4.light` switch action that flips `UserOutputValue` only inside a validated `LightController0`/`UserOutput0` route transaction with readback. Requires Core with `IDeviceObservationControl/1.0` for the panel switch state.
 - Publish one bounded 1 s compact observation (stage state, position, currently selected `DeviceTemperature` sensor, selector statuses and light) through `IDeviceObservationControl/1.0`, serialized on the existing device locks, suspended and marked stale while acquisition or explicit work runs, and cleared on disconnect. Units come only from live feature descriptions; unsupported sensors/features are hidden. Physical H8 acceptance of the new panel state is still pending.
 - Implement `IDeviceRuntime::requestDeviceTargets` from the retained device discovery, so reading the device catalog no longer creates a C4 device handle. Requires Core with the session-free catalog read in `IDeviceRuntime/8.0`.
