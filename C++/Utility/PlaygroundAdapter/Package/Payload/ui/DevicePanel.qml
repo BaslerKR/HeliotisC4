@@ -130,14 +130,6 @@ Item {
         return word;
     }
 
-    function dotFill(entry) {
-        return root.dotStyle(entry)[0];
-    }
-
-    function dotBorder(entry) {
-        return root.dotStyle(entry)[1];
-    }
-
     function dotStyle(entry) {
         if (!entry || entry.quality !== "fresh" || entry.available !== true)
             return ["transparent", Ui.Theme.colors.border];
@@ -280,11 +272,12 @@ Item {
 
                         Ui.Label {
                             objectName: "DevicePanelObservationAge"
-                            text: root.ageInfo().text
+                            readonly property var observationAge: root.ageInfo()
+                            text: observationAge.text
                             inkRole: "secondaryText"
                             sizeRole: "compact"
                             Accessible.name: qsTr("Sample age")
-                            Accessible.description: root.ageInfo().tip
+                            Accessible.description: observationAge.tip
                             Layout.alignment: Qt.AlignVCenter
                         }
                     }
@@ -350,9 +343,10 @@ Item {
                                             width: 7
                                             height: 7
                                             radius: 3
-                                            color: root.dotFill(modelData)
+                                            readonly property var indicatorStyle: root.dotStyle(modelData)
+                                            color: indicatorStyle[0]
                                             border.width: 1
-                                            border.color: root.dotBorder(modelData)
+                                            border.color: indicatorStyle[1]
                                             Layout.alignment: Qt.AlignVCenter
                                         }
 
