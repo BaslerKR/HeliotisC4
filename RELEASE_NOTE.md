@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Share the graphics allocation fixture between adapter and stream tests and check actual allocator calls on successful and refused frame requests.
+
 - Compose the full device panel from the Host `Playground.DevicePanel` `SinglePanel` instead of the package-local V3 panel copy: delete the local editor/glyph control copies and unused glyph assets, read theme from `Playground.UI` instead of the bridge `theme` copy, and keep only the outlined observation section as package-owned panel content. Stage Init and the Light switch render through the generic declared-actions row with the package glyphs supplied by the Host; panel behavior and the pending physical H8 acceptance are unchanged.
 
 - Add the motion-only `heliotis-c4.stage-init` toolbar action (explicit confirm, no profile reset, not cancellable) beside the unchanged full-profile `heliotis-c4.init`, and the `heliotis-c4.light` switch action that flips `UserOutputValue` only inside a validated `LightController0`/`UserOutput0` route transaction with readback. Requires Core with `IDeviceObservationControl/1.0` for the panel switch state.
