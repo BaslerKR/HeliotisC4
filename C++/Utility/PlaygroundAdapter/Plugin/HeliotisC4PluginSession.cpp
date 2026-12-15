@@ -62,7 +62,6 @@ HeliotisC4PluginSession::~HeliotisC4PluginSession()
     if (_disconnectionWatcher) _disconnectionWatcher->waitForFinished();
     if (_initializationWatcher) _initializationWatcher->waitForFinished();
     if (_stageInitWatcher) _stageInitWatcher->waitForFinished();
-    if (_featureWatcher) _featureWatcher->waitForFinished();
     if (_featureReadWatcher) _featureReadWatcher->waitForFinished();
     if (_armWatcher) _armWatcher->waitForFinished();
     _controller.reset();
@@ -181,7 +180,7 @@ bool HeliotisC4PluginSession::sdkOperationPending() const
 bool HeliotisC4PluginSession::controlBusy() const
 {
     return _discoveryWatcher || _connectionWatcher || _disconnectionWatcher || _initializationWatcher
-        || _stageInitWatcher || _featureWatcher || _featureReadWatcher || _armWatcher
+        || _stageInitWatcher || _featureReadWatcher || _armWatcher
         || _disconnectPending;
 }
 
@@ -597,70 +596,11 @@ bool HeliotisC4PluginSession::initializeStageMotion(Completion completion)
     return true;
 }
 
-bool HeliotisC4PluginSession::runFeatureOperation(
-    FeatureOperation operation,
-    const bool refreshFeaturesAfterSuccess,
-    std::function<void(bool)> completion)
-{
-    if (!_device || !_device->isOpened()
-        || sdkOperationPending() || _device->requiresReconnect()) {
-        qWarning().noquote() << "[Heliotis C4] Feature operation ignored because the device is unavailable or busy.";
-        if (completion) completion(false);
-        return false;
-    }
-
-    _featureWatcher = std::make_unique<QFutureWatcher<HeliotisFeatureOperationResult>>();
-    auto* watcher = _featureWatcher.get();
-    QObject::connect(watcher, &QFutureWatcher<HeliotisFeatureOperationResult>::finished, this,
-        [this, watcher, refreshFeaturesAfterSuccess, completion = std::move(completion)]() mutable {
-            if (!_featureWatcher || _featureWatcher.get() != watcher) return;
-            const HeliotisFeatureOperationResult result = watcher->result();
-            _featureWatcher.reset();
-            qInfo().noquote() << "[Heliotis C4] Asynchronous feature operation finished:"
-                              << "succeeded=" << result.succeeded
-                              << "elapsedMs=" << result.elapsedMs;
-            if (!result.succeeded) {
-                qWarning().noquote() << "[Heliotis C4] Feature operation failed:" << result.error;
-                if (completion) completion(false);
-                return;
-            }
-            if (refreshFeaturesAfterSuccess) {
-                refreshFeatureTree([completion = std::move(completion)](const bool refreshed) mutable {
-                    if (completion) completion(refreshed);
-                });
-                return;
-            }
-            if (completion) completion(true);
-        });
-    watcher->setFuture(QtConcurrent::run([device = _device.get(), operation = std::move(operation)]() mutable {
-        const auto started = std::chrono::steady_clock::now();
-        std::string error;
-        bool succeeded = false;
-        try {
-            succeeded = device && operation(device, &error);
-        } catch (const std::exception& exception) {
-            error = exception.what();
-        } catch (...) {
-            error = "An unknown exception occurred while applying a Heliotis feature change.";
-        }
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - started);
-        return HeliotisFeatureOperationResult{
-            succeeded,
-            QString::fromStdString(error.empty() && !succeeded
-                ? std::string("Heliotis feature operation failed.")
-                : error),
-            static_cast<qint64>(elapsed.count()),
-        };
-    }));
-    return true;
-}
-
 void HeliotisC4PluginSession::refreshFeatureTree(std::function<void(bool)> completion)
 {
     if (!_device || !_device->isOpened() || _discoveryWatcher
         || _connectionWatcher || _disconnectionWatcher || _initializationWatcher || _stageInitWatcher
-        || _featureWatcher || _disconnectPending || _device->requiresReconnect()
+        || _disconnectPending || _device->requiresReconnect()
         || (_controller && _controller->parameterWorkActive())) {
         qWarning().noquote() << "[Heliotis C4] Feature refresh skipped because the device is unavailable or busy.";
         if (completion) completion(false);

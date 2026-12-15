@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Remove the retired widget's unused feature-mutation task and watcher. Parameter writes and commands still use the typed source controller.
+
 - Avoid copying the queued panel sample and the previous snapshot when publishing observations.
 
 - Share the sample age calculation between the visible label and its accessible description, and derive the fill and border of each indicator together.

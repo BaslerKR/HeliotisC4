@@ -43,13 +43,6 @@ struct HeliotisInitializationResult {
     qint64 elapsedMs = 0;
 };
 
-/** Carries one serialized feature mutation result to the session thread. */
-struct HeliotisFeatureOperationResult {
-    bool succeeded = false;
-    QString error;
-    qint64 elapsedMs = 0;
-};
-
 /** Carries one background feature-tree snapshot to the session thread. */
 struct HeliotisFeatureReadResult {
     heliotis::HeliotisC4::FeatureList features;
@@ -106,7 +99,6 @@ public:
     void setTitleChangedCallback(std::function<void(const QString&)> callback) override;
 
 private:
-    using FeatureOperation = std::function<bool(heliotis::HeliotisC4Device*, std::string*)>;
     using Completion = HeliotisC4ControlBackend::Completion;
 
     /** Connects the session-owned controller signals once. */
@@ -179,16 +171,6 @@ private:
      *       reference profile or any trigger/illumination value.
      */
     bool initializeStageMotion(Completion completion = {});
-    /**
-     * Runs one serialized feature mutation away from the session thread.
-     *
-     * @param operation Device mutation to execute.
-     * @param refreshFeaturesAfterSuccess Whether to reread feature metadata afterward.
-     * @param completion Optional callback receiving the final operation result.
-     * @return True when the asynchronous operation was scheduled.
-     */
-    bool runFeatureOperation(FeatureOperation operation, bool refreshFeaturesAfterSuccess = true,
-        std::function<void(bool)> completion = {});
     /** Reads the SDK feature tree without blocking the session thread. */
     void refreshFeatureTree(std::function<void(bool)> completion = {});
 
@@ -211,7 +193,6 @@ private:
     std::unique_ptr<QFutureWatcher<HeliotisDisconnectionResult>> _disconnectionWatcher;
     std::unique_ptr<QFutureWatcher<HeliotisInitializationResult>> _initializationWatcher;
     std::unique_ptr<QFutureWatcher<HeliotisInitializationResult>> _stageInitWatcher;
-    std::unique_ptr<QFutureWatcher<HeliotisFeatureOperationResult>> _featureWatcher;
     std::unique_ptr<QFutureWatcher<HeliotisFeatureReadResult>> _featureReadWatcher;
     std::unique_ptr<QFutureWatcher<HeliotisAcquisitionArmResult>> _armWatcher;
     std::function<void(bool)> _featureRefreshCompletion;
