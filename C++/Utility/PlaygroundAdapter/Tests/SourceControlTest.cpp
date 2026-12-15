@@ -767,7 +767,12 @@ int main(int argc, char** argv)
             require(controller.refreshObservationsNow(), "The first tick during a sample must be admitted.");
             require(!controller.refreshObservationsNow(),
                     "A second tick must coalesce while a sample is in flight.");
-            require(waitFor([&] { return fake::panelReads.load() == readsBefore + 1; }),
+            // The worker counts the read before the controller publishes its result.
+            require(waitFor([&] {
+                        const auto sample = controller.observationSnapshot();
+                        return cached && sample && sample->sequence > cached->sequence
+                            && fake::panelReads.load() == readsBefore + 1;
+                    }),
                     "Coalesced ticks must produce exactly one device sample.");
             fake::panelDelayMs.store(0);
 
@@ -973,12 +978,22 @@ int main(int argc, char** argv)
             // Light tool: confirmed readback, unknown refusal, and connection fencing.
             std::optional<ApiResult<QJsonValue>> lightResult;
             int lightCompletions = 0;
+            std::uint64_t lightPatchSequence = 0;
+            // A completion follows the Light-only patch, not the async full sample.
+            const auto waitForLightRefresh = [&] {
+                return waitFor([&] {
+                    const auto sample = controller.observationSnapshot();
+                    return sample && sample->sequence > lightPatchSequence && lightDescriptor().available;
+                });
+            };
             const auto invokeLight = [&](const QString& callId, const QString& connectionId, const bool on) {
                 lightResult.reset();
                 return execution->requestToolWithProgress(callId, QStringLiteral("heliotis-c4.light"), 1,
                     QJsonObject{{QStringLiteral("connectionId"), connectionId},
                                 {QStringLiteral("on"), on}},
-                    {}, [&lightResult, &lightCompletions](ApiResult<QJsonValue> result) {
+                    {}, [&lightResult, &lightCompletions, &lightPatchSequence, &controller](ApiResult<QJsonValue> result) {
+                        const auto patch = controller.observationSnapshot();
+                        lightPatchSequence = patch ? patch->sequence : 0;
                         ++lightCompletions;
                         lightResult = std::move(result);
                     });
@@ -991,6 +1006,7 @@ int main(int argc, char** argv)
                         && lightResult->value().toObject().value("on").toBool()
                         && fake::lightWrites.load() == writesBefore + 1 && fake::lightState,
                     "A light call must complete with its confirmed readback.");
+            require(waitForLightRefresh(), "The successful Light call must refresh before another write.");
             require(!invokeLight(QStringLiteral("light-stale"), QStringLiteral("previous"), true).succeeded()
                         && fake::lightWrites.load() == writesBefore + 1,
                     "A light call for a superseded connection must be refused before any write.");
@@ -1004,6 +1020,7 @@ int main(int argc, char** argv)
 
             // Both writes request off. A mismatch reads back on; a failed write may still read off.
             const auto checkLightFailure = [&](fake::LightMode mode, const QString& id, bool readback) {
+                if (!waitForLightRefresh()) return false;
                 fake::lightMode = mode;
                 const int writes = fake::lightWrites.load();
                 const int completions = lightCompletions;
@@ -1019,6 +1036,8 @@ int main(int argc, char** argv)
             require(checkLightFailure(fake::LightMode::WriteFail, QStringLiteral("light-write-fail"), false),
                     "A matching readback must not turn a failed write into success.");
             fake::lightMode = fake::LightMode::None;
+
+            require(waitForLightRefresh(), "The final failed Light write must also recover its observation.");
 
             // Stage Init: typed confirm without effect, then the shared session path.
             std::optional<ApiResult<QJsonValue>> stageResult;
