@@ -972,12 +972,16 @@ int main(int argc, char** argv)
 
             // Light tool: confirmed readback, unknown refusal, and connection fencing.
             std::optional<ApiResult<QJsonValue>> lightResult;
+            int lightCompletions = 0;
             const auto invokeLight = [&](const QString& callId, const QString& connectionId, const bool on) {
                 lightResult.reset();
                 return execution->requestToolWithProgress(callId, QStringLiteral("heliotis-c4.light"), 1,
                     QJsonObject{{QStringLiteral("connectionId"), connectionId},
                                 {QStringLiteral("on"), on}},
-                    {}, [&lightResult](ApiResult<QJsonValue> result) { lightResult = std::move(result); });
+                    {}, [&lightResult, &lightCompletions](ApiResult<QJsonValue> result) {
+                        ++lightCompletions;
+                        lightResult = std::move(result);
+                    });
             };
             fake::lightMode = fake::LightMode::None;
             const int writesBefore = fake::lightWrites.load();
@@ -997,6 +1001,23 @@ int main(int argc, char** argv)
                         && lightResult->error()->details.value("effect") == QLatin1String("unknown")
                         && lightResult->error()->details.value("on").isUndefined(),
                     "An unreadable light output must fail as unknown without a false state.");
+
+            // Both writes request off. A mismatch reads back on; a failed write may still read off.
+            const auto checkLightFailure = [&](fake::LightMode mode, const QString& id, bool readback) {
+                fake::lightMode = mode;
+                const int writes = fake::lightWrites.load();
+                const int completions = lightCompletions;
+                return invokeLight(id, connection, false).succeeded()
+                    && waitFor([&] { return lightResult.has_value(); })
+                    && lightCompletions == completions + 1 && fake::lightWrites.load() == writes + 1
+                    && lightResult->error() && lightResult->error()->code == ApiErrorCode::Internal
+                    && lightResult->error()->details.value("effect") == QLatin1String("unknown")
+                    && lightResult->error()->details.value("on") == QJsonValue(readback);
+            };
+            require(checkLightFailure(fake::LightMode::Mismatch, QStringLiteral("light-mismatch"), true),
+                    "A mismatched readback must report the actual state, not the requested state.");
+            require(checkLightFailure(fake::LightMode::WriteFail, QStringLiteral("light-write-fail"), false),
+                    "A matching readback must not turn a failed write into success.");
             fake::lightMode = fake::LightMode::None;
 
             // Stage Init: typed confirm without effect, then the shared session path.

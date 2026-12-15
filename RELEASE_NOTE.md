@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Test that failed Light calls report known readbacks without claiming a successful write.
+
 - Share the graphics allocation fixture between adapter and stream tests and check actual allocator calls on successful and refused frame requests.
 
 - Compose the full device panel from the Host `Playground.DevicePanel` `SinglePanel` instead of the package-local V3 panel copy: delete the local editor/glyph control copies and unused glyph assets, read theme from `Playground.UI` instead of the bridge `theme` copy, and keep only the outlined observation section as package-owned panel content. Stage Init and the Light switch render through the generic declared-actions row with the package glyphs supplied by the Host; panel behavior and the pending physical H8 acceptance are unchanged.
