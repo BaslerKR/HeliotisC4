@@ -302,8 +302,8 @@ class HeliotisC4Plugin final : public QObject, public IDeviceRuntime, public IDe
     Q_INTERFACES(IDeviceRuntime IDevicePluginSettings IDeviceRangeDiagnostics IDeviceImageDiagnostics)
 
 public:
-    /** Selects the host-owned INI used for feature favorites; other keys are preserved. */
-    void setSettingsFile(const QString& fileName) override { _settingsFile = fileName; }
+    /** Keeps the optional settings receiver; the host panel owns favorites. */
+    void setSettingsFile(const QString&) override {}
 
     /** Installs or clears the best-effort range rejection sink on the runtime owner thread. */
     void setRangeRejectionSink(DeviceRangeRejectionSink sink) noexcept override
@@ -383,7 +383,7 @@ public:
                 devices = _discoveredDevices;
             }
             return std::make_unique<HeliotisC4PluginSession>(
-                system, std::move(device), std::move(devices), _settingsFile,
+                system, std::move(device), std::move(devices),
                 _rangeRejectionSink.load(std::memory_order_acquire),
                 _imageRejectionSink.load(std::memory_order_acquire));
         } catch (const std::exception& error) {
@@ -454,7 +454,6 @@ private:
     std::unique_ptr<HeliotisRuntimeLibrary> _runtimeLibrary;
 #endif
     std::shared_ptr<heliotis::HeliotisC4System> _system;
-    QString _settingsFile;
     std::atomic<DeviceRangeRejectionSink> _rangeRejectionSink{nullptr};
     std::atomic<DeviceImageRejectionSink> _imageRejectionSink{nullptr};
 };

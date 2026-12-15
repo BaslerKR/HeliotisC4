@@ -213,7 +213,7 @@ int main(int argc, char** argv)
     {
         HeliotisC4PluginSession session(nullptr,
             std::make_unique<heliotis::HeliotisC4Device>(nullptr),
-            {{0, 0, "H8 Interface", "H8-0001"}}, QString{}, nullptr);
+            {{0, 0, "H8 Interface", "H8-0001"}}, nullptr);
         session.setTitleChangedCallback([&](const QString& value) { title = value; });
         auto* controller = static_cast<HeliotisC4SourceController*>(session.sourceController());
         require(controller != nullptr, "The session must expose its source controller.");

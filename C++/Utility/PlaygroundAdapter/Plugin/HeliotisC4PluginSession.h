@@ -75,8 +75,6 @@ public:
      * @param system Shared discovery/runtime owner for the plugin instance.
      * @param device Device facade whose SDK lifetime is owned by this session.
      * @param devices Copied discovery snapshot exposed through the device tool contract.
-     * @param settingsFile Host-owned INI retained for constructor compatibility; the Host panel
-     *        owns the favourites store and namespace.
      * @param rangeRejectionSink Borrowed optional range rejection sink.
      * @param imageRejectionSink Borrowed optional image rejection sink.
      * @param parent Owning Qt object; the session is a QObject so background completions keep a
@@ -86,7 +84,6 @@ public:
         std::shared_ptr<heliotis::HeliotisC4System> system,
         std::unique_ptr<heliotis::HeliotisC4Device> device,
         std::vector<heliotis::DeviceDescriptor> devices,
-        QString settingsFile,
         DeviceRangeRejectionSink rangeRejectionSink = nullptr,
         DeviceImageRejectionSink imageRejectionSink = nullptr,
         QObject* parent = nullptr);
@@ -177,7 +174,6 @@ private:
     std::shared_ptr<heliotis::HeliotisC4System> _system;
     std::unique_ptr<heliotis::HeliotisC4Device> _device;
     std::vector<heliotis::DeviceDescriptor> _devices;
-    QString _settingsFile;
     std::unique_ptr<HeliotisC4SourceController> _controller;
     std::optional<heliotis::DeviceDescriptor> _connectedTarget;
     // Pending device-tool completions; each runs once on the session thread.

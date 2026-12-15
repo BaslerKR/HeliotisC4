@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Remove the retired feature widget's unused settings-path storage while keeping the optional settings receiver.
+
 - Remove the retired widget's unused feature-mutation task and watcher. Parameter writes and commands still use the typed source controller.
 
 - Avoid copying the queued panel sample and the previous snapshot when publishing observations.
