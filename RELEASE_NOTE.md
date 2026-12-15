@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Share the sample age calculation between the visible label and its accessible description, and derive the fill and border of each indicator together.
+
 - Test that failed Light calls report known readbacks without claiming a successful write.
 
 - Share the graphics allocation fixture between adapter and stream tests and check actual allocator calls on successful and refused frame requests.
