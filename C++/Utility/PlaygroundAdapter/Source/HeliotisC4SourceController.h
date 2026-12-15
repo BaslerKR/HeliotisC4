@@ -284,7 +284,7 @@ private:
     bool sampleObservation(const std::string& connection, heliotis::PanelObservation* sample,
                            bool* restoreFailed, std::string* error);
     /** Commits one device sample on the owner thread and notifies the listener. */
-    void publishObservation(heliotis::PanelObservation sample, bool restoreFailed,
+    void publishObservation(const heliotis::PanelObservation& sample, bool restoreFailed,
                             const std::string& expectedConnection, std::uint64_t generation);
     /**
      * @brief Applies the light transaction's authoritative readback on the owner thread.

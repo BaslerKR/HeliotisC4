@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Avoid copying the queued panel sample and the previous snapshot when publishing observations.
+
 - Share the sample age calculation between the visible label and its accessible description, and derive the fill and border of each indicator together.
 
 - Test that failed Light calls report known readbacks without claiming a successful write.

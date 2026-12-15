@@ -1513,7 +1513,7 @@ void HeliotisC4SourceController::clearObservations()
     }
 }
 
-void HeliotisC4SourceController::publishObservation(heliotis::PanelObservation sample,
+void HeliotisC4SourceController::publishObservation(const heliotis::PanelObservation& sample,
                                                     const bool restoreFailed,
                                                     const std::string& expectedConnection,
                                                     const std::uint64_t generation)
@@ -1561,8 +1561,7 @@ void HeliotisC4SourceController::publishObservation(heliotis::PanelObservation s
         entry.stateLabel = raw.stateLabel;
         entry.supported = raw.supported;
         entry.available = raw.available && !restoreFailed;
-        entry.quality = entry.available ? DeviceObservationQuality::Fresh
-            : restoreFailed ? DeviceObservationQuality::Unknown : DeviceObservationQuality::Unknown;
+        entry.quality = entry.available ? DeviceObservationQuality::Fresh : DeviceObservationQuality::Unknown;
         entry.unavailableReason = restoreFailed
             ? "The selector could not be restored; the sample is invalid."
             : raw.unavailableReason;
@@ -1581,11 +1580,10 @@ void HeliotisC4SourceController::publishObservation(heliotis::PanelObservation s
     Listener listener;
     {
         std::lock_guard<std::mutex> lock(_observationMutex);
-        const auto previous = _observationCache;
         const bool becameInvalid = restoreFailed && !_observationRestoreFailedLogged;
         _observationRestoreFailedLogged = restoreFailed;
         snapshot.sequence = ++_observationSequence;
-        if (previous) {
+        if (const auto& previous = _observationCache) {
             for (const auto& entry : snapshot.entries) {
                 const auto before = std::find_if(previous->entries.cbegin(), previous->entries.cend(),
                     [&entry](const DeviceObservationEntry& candidate) {
@@ -1750,7 +1748,7 @@ bool HeliotisC4SourceController::refreshObservationsNow()
                 markObservationsStale();
                 return;
             }
-            publishObservation(std::move(result), restoreFailed, connection, generation);
+            publishObservation(result, restoreFailed, connection, generation);
         }, Qt::QueuedConnection);
     });
     return true;
