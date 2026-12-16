@@ -8,7 +8,7 @@ The public boundary is split into:
 
 - `HeliotisC4::Core`: SDK-neutral values plus the optional C4 implementation.
 - `heliotis::Frame`: deep-owned multipart data and Scan3d metadata.
-- A widget-free Playground package: `HeliotisC4Plugin` links `Playground::DeviceRuntimeContract`, the adapter and Qt Core/Concurrent only, with no Qt Widgets, Resources widget/dialog library or OpenGL dependency.
+- A widget-free Playground package: `HeliotisC4Plugin` links `Playground::DeviceRuntimeContract`, the adapter and Qt Core/Concurrent only, with no Qt Widgets, `Playground::UI` (DesignSystem) library or OpenGL dependency.
 - An optional renderer adapter that is not required for discovery, control, or acquisition.
 
 ## SDK and Runtime Contract
