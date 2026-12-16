@@ -23,7 +23,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <algorithm>
 
@@ -2278,6 +2280,13 @@ void HeliotisC4SourceController::publishParameterSnapshot(
     bool queued = false;
     {
         std::lock_guard<std::mutex> lock(_watchMutex);
+        if (_parameterWatches.empty()) return;
+        // The descriptors stay in place while all watches share this membership index.
+        std::unordered_set<std::string_view> currentNames;
+        currentNames.reserve(descriptors.size());
+        for (const auto& descriptor : descriptors)
+            currentNames.emplace(descriptor.target.name);
+
         for (auto it = _parameterWatches.cbegin(); it != _parameterWatches.cend(); ++it) {
             const auto& watch = it->second;
             if (!watch->active.load() || watch->connectionId != connection) continue;
@@ -2289,11 +2298,8 @@ void HeliotisC4SourceController::publishParameterSnapshot(
                     changed.push_back(descriptor);
             }
             for (const auto& entry : watch->delivered) {
-                const auto current = std::find_if(descriptors.begin(), descriptors.end(),
-                    [&entry](const DeviceParameterDescriptor& descriptor) {
-                        return descriptor.target.name == entry.first;
-                    });
-                if (current == descriptors.end()) invalidated.push_back(entry.second.target);
+                if (currentNames.find(entry.first) == currentNames.end())
+                    invalidated.push_back(entry.second.target);
             }
             if (changed.empty() && invalidated.empty()) continue;
             if (changed.size() > deviceParameterDeltaDescriptorLimit

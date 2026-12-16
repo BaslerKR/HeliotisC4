@@ -509,12 +509,12 @@ int main(int argc, char** argv)
                 "A connected controller must admit a bounded change subscription.");
         require(waitFor([&] {
                     std::lock_guard<std::mutex> lock(changeMutex);
-                    return !changes.empty();
+                    return !changes.empty() && !controller.externalBusy();
                 }),
                 "A subscription must deliver its initial snapshot.");
         {
             std::lock_guard<std::mutex> lock(changeMutex);
-            require(changes.front().kind == DeviceParameterChangeKind::Snapshot
+            require(changes.size() == 1 && changes.front().kind == DeviceParameterChangeKind::Snapshot
                         && changes.front().sequence == 1
                         && !changes.front().descriptors.empty()
                         && changes.front().descriptors.front().categoryPath
@@ -528,17 +528,72 @@ int main(int argc, char** argv)
                 "A subscribed parameter write must complete.");
         require(waitFor([&] {
                     std::lock_guard<std::mutex> lock(changeMutex);
-                    return !changes.empty();
+                    return !changes.empty() && !controller.externalBusy();
                 }),
                 "An applied write must publish one delta.");
         {
             std::lock_guard<std::mutex> lock(changeMutex);
-            require(changes.front().kind == DeviceParameterChangeKind::Delta
+            require(changes.size() == 1 && changes.front().kind == DeviceParameterChangeKind::Delta
                         && changes.front().sequence == 2
                         && !changes.front().descriptors.empty(),
                     "A write delta must be revision-stamped and sequenced.");
             changes.clear();
         }
+        // A name may disappear from the typed inventory even if the SDK still reports it.
+        const auto generation = connection.toStdString();
+        require(parameters->requestParameterChanges(generation, "watch-2", collect).error == Error::None
+                    && waitFor([&] {
+                        std::lock_guard<std::mutex> lock(changeMutex);
+                        return !changes.empty() && !controller.externalBusy();
+                    }), "A second watch must get its own snapshot.");
+        std::uint64_t currentRevision = 0;
+        {
+            std::lock_guard<std::mutex> lock(changeMutex);
+            require(changes.size() == 1 && changes.front().subscriptionId == "watch-2"
+                        && changes.front().kind == DeviceParameterChangeKind::Snapshot
+                        && changes.front().sequence == 1,
+                    "A new watch must not reset the first watch.");
+            if (!changes.empty()) currentRevision = changes.front().revision;
+            changes.clear();
+        }
+        auto reduced = fake::features;
+        reduced.erase(reduced.begin() + 1); // Gain removed
+        reduced[1].type = heliotis::FeatureType::Unknown; // TriggerMode no longer typed
+        auto restored = fake::features;
+        std::swap(restored[1], restored[2]);
+        controller.publishParameterSnapshot(reduced);
+        controller.publishParameterSnapshot(reduced);
+        controller.publishParameterSnapshot(restored);
+        QCoreApplication::processEvents();
+        {
+            std::lock_guard<std::mutex> lock(changeMutex);
+            require(changes.size() == 4, "An unchanged inventory must not emit a delta.");
+            const auto checkWatch = [&](const std::string& id, std::uint64_t first) {
+                const auto matches = [&](const auto& item) { return item.subscriptionId == id; };
+                const auto removed = std::find_if(changes.begin(), changes.end(), matches);
+                require(removed != changes.end() && removed->kind == DeviceParameterChangeKind::Delta
+                            && removed->sequence == first && removed->connectionId == generation
+                            && removed->revision == currentRevision && removed->descriptors.empty()
+                            && removed->invalidated.size() == 2 && removed->invalidated[0].name == "Gain"
+                            && removed->invalidated[1].name == "TriggerMode",
+                        "Invalidate only removed or no-longer-typed features in name order.");
+                if (removed == changes.end()) return;
+                const auto added = std::find_if(removed + 1, changes.end(), matches);
+                require(added != changes.end() && added->kind == DeviceParameterChangeKind::Delta
+                            && added->sequence == first + 1 && added->connectionId == generation
+                            && added->revision == currentRevision && added->invalidated.empty()
+                            && added->descriptors.size() == 2 && added->descriptors[0].target.name == "TriggerMode"
+                            && added->descriptors[1].target.name == "Gain",
+                        "Reappearing features must be delivered in observation order.");
+            };
+            checkWatch("watch-1", 3);
+            checkWatch("watch-2", 2);
+            changes.clear();
+        }
+        require(parameters->releaseParameterChanges(generation, "watch-2", [](DeviceParameterResult) {})
+                    .error == Error::None && controller.parameterWatchesActive(),
+                "Releasing one watch must leave the other active.");
+
         // A bounded queue never loses changes silently: twenty observations
         // without an event loop turn must produce one explicit resync snapshot.
         for (int step = 0; step < 20; ++step) {
@@ -557,9 +612,9 @@ int main(int argc, char** argv)
         {
             std::lock_guard<std::mutex> lock(changeMutex);
             bool sawResync = false;
-            std::uint64_t previousSequence = 2;
+            std::uint64_t previousSequence = 4;
             for (const auto& change : changes) {
-                require(change.sequence > previousSequence,
+                require(change.subscriptionId == "watch-1" && change.sequence > previousSequence,
                     "Delivered change sequences must keep increasing.");
                 previousSequence = change.sequence;
                 if (!change.resync) continue;
