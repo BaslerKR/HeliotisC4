@@ -5,7 +5,6 @@
 set(PLAYGROUND_PLUGIN_ID "heliotis-c4")
 set(PLAYGROUND_PLUGIN_VERSION "0.4.0")
 # Host-provided frame storage (IFrameContextClient) and the image writer first ship in Core 0.7.0.
-set(PLAYGROUND_PLUGIN_MINIMUM_CORE_VERSION "0.7.0")
 set(PLAYGROUND_PLUGIN_DISPLAY_NAME "Heliotis C4")
 # Optional presentation metadata; consumers must export it to manifests/catalogs.
 set(PLAYGROUND_PLUGIN_SUBTITLE "C4Utility")
