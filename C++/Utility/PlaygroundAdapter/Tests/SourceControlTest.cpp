@@ -231,7 +231,11 @@ public:
         connectIndex = index;
         return store("connect", std::move(completion));
     }
-    bool disconnect(Completion completion) override { return store("disconnect", std::move(completion)); }
+    bool disconnect(Completion completion) override
+    {
+        ++disconnectAttempts;
+        return store("disconnect", std::move(completion));
+    }
     bool arm(const bool continuous, Completion completion) override
     {
         return store(continuous ? "live" : "single", std::move(completion));
@@ -260,6 +264,7 @@ public:
     bool admit = true;
     int initializations = 0;
     int motionInitializations = 0;
+    int disconnectAttempts = 0;
     std::function<bool()> cancelledPredicate;
     std::vector<heliotis::DeviceDescriptor> devices;
     std::optional<heliotis::DeviceDescriptor> connected;
@@ -1237,14 +1242,21 @@ int main(int argc, char** argv)
                         return !changes.empty();
                     }),
                 "A terminal-change subscription must snapshot before disconnect.");
+        // The snapshot notification can be delivered before the parameter
+        // worker releases its separate control admission.
+        require(waitFor([&] { return !controller.externalBusy(); }),
+                "The terminal snapshot must eventually release parameter admission.");
         {
             std::lock_guard<std::mutex> lock(changeMutex);
             changes.clear();
         }
 
+        const int attemptsBeforeRefusal = backend.disconnectAttempts;
         backend.admit = false;
-        require(tool("disconnect", connection.toStdString()).error == Lifecycle::Busy
-                    && !controller.externalBusy(),
+        const auto refusedDisconnect = tool("disconnect", connection.toStdString());
+        require(backend.disconnectAttempts == attemptsBeforeRefusal + 1,
+                "The refused disconnect must reach the session backend.");
+        require(refusedDisconnect.error == Lifecycle::Busy && !controller.externalBusy(),
                 "A session refusal must release lifecycle admission.");
         backend.admit = true;
         require(tool("disconnect", connection.toStdString()).error == Lifecycle::None, "Disconnect is admitted.");
