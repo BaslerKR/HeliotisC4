@@ -217,7 +217,7 @@ int main(int argc, char** argv)
         session.setTitleChangedCallback([&](const QString& value) { title = value; });
         auto* controller = static_cast<HeliotisC4SourceController*>(session.sourceController());
         require(controller != nullptr, "The session must expose its source controller.");
-        controller->setFrameConsumer([&](SessionFrame&&, unsigned) { ++delivered; });
+        controller->setFrameConsumer([&](DeviceFrame&&, unsigned) { ++delivered; });
 
         // A refused start must publish the observed inactive state so a worker proxy does not
         // keep its optimistic active state (the same rule as Gocator).

@@ -1291,10 +1291,10 @@ int main(int argc, char** argv)
                         std::vector<std::uint16_t>{42U}}};
         fake::frame(heliotis::Frame(frame));
         require(callable.sourceRuntimeDiagnostics(0)->delivered == 0, "No consumer means no source delivery.");
-        controller.setFrameConsumer([](SessionFrame&&, unsigned) {});
+        controller.setFrameConsumer([](DeviceFrame&&, unsigned) {});
         fake::frame(heliotis::Frame(frame));
         require(callable.sourceRuntimeDiagnostics(0)->delivered == 1, "A successful consumer reaches the source query.");
-        controller.setFrameConsumer([](SessionFrame&&, unsigned) { throw std::runtime_error("consumer failure"); });
+        controller.setFrameConsumer([](DeviceFrame&&, unsigned) { throw std::runtime_error("consumer failure"); });
         fake::frame(heliotis::Frame(frame));
         const auto failed = callable.sourceRuntimeDiagnostics(0);
         require(failed->delivered == 1 && failed->failed == 2, "A failed consumer increments only failures.");

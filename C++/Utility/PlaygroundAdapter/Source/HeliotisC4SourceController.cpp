@@ -3,7 +3,7 @@
 
 #include "Utility/PlaygroundAdapter/HeliotisGraphicsFrameStream.h"
 #include "Utility/PlaygroundAdapter/HeliotisC4GraphicsFrameAdapter.h"
-#include "DeviceRuntime/Contract/SessionFrame.h"
+#include "DeviceRuntime/Contract/DeviceFrame.h"
 
 #include <QByteArray>
 #include <QDateTime>
@@ -460,7 +460,7 @@ void HeliotisC4SourceController::handleFrame(GraphicsFrame&& payload, const unsi
                           << "range=" << payload.hasRangeFrame();
     }
     if (!_frameConsumer) return;
-    SessionFrame frame;
+    DeviceFrame frame;
     frame.payload = std::move(payload);
     frame.frameSeq = frame.payload.metadata().frameIndex;
     _frameConsumer(std::move(frame), sourceIndex);
