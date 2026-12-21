@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Deliver the frame payload and producer sequence through DeviceFrame in the device adapter. Retain an active frame callback until it returns when the consumer is cleared or replaced.
+
 - Remove the retired feature widget's unused settings-path storage while keeping the optional settings receiver.
 
 - Remove the retired widget's unused feature-mutation task and watcher. Parameter writes and commands still use the typed source controller.
