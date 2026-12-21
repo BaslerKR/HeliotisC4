@@ -339,7 +339,9 @@ std::uint64_t HeliotisC4SourceController::droppedFrames() const noexcept
 
 void HeliotisC4SourceController::setFrameConsumer(FrameConsumer consumer)
 {
-    _frameConsumer = std::move(consumer);
+    std::shared_ptr<const FrameConsumer> slot;
+    if (consumer) slot = std::make_shared<const FrameConsumer>(std::move(consumer));
+    std::atomic_store(&_frameConsumer, std::move(slot));
 }
 
 bool HeliotisC4SourceController::supports3D() const
@@ -459,11 +461,12 @@ void HeliotisC4SourceController::handleFrame(GraphicsFrame&& payload, const unsi
                           << "armFrameCount=" << armFrameCount
                           << "range=" << payload.hasRangeFrame();
     }
-    if (!_frameConsumer) return;
+    const auto consumer = std::atomic_load(&_frameConsumer);
+    if (!consumer) return;
     DeviceFrame frame;
     frame.payload = std::move(payload);
     frame.frameSeq = frame.payload.metadata().frameIndex;
-    _frameConsumer(std::move(frame), sourceIndex);
+    (*consumer)(std::move(frame), sourceIndex);
     _deliveredFrames.fetch_add(1);
     _diagnosticDelivered.fetch_add(1);
 }

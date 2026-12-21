@@ -9,13 +9,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -219,6 +223,81 @@ bool waitFor(const std::function<bool()>& condition)
     QCoreApplication::processEvents();
     return condition();
 }
+
+struct LifetimeSentinel {
+    explicit LifetimeSentinel(std::atomic<int>* ended) noexcept : ended(ended) {}
+    ~LifetimeSentinel() { ended->fetch_add(1, std::memory_order_relaxed); }
+    std::atomic<int>* ended;
+};
+
+bool waitUntil(const std::function<bool()>& ready, const std::chrono::milliseconds limit)
+{
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (!ready()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+/**
+ * @brief Runs consumer lifetime probes through external references.
+ * @note After a reentrant clear or an overlapping replacement, the baseline destroys the
+ *       closure while it is still executing. The helper only accesses its own external state
+ *       after that point, so the probe never reads a destroyed capture.
+ */
+class CallbackLifetimeProbe {
+public:
+    enum class OldAction { ClearReentrantly, BlockUntilReleased };
+
+    void oldConsumer()
+    {
+        oldCalls.fetch_add(1, std::memory_order_relaxed);
+        if (oldAction == OldAction::ClearReentrantly) {
+            if (controller) controller->setFrameConsumer({});
+            aliveAfterReentrantClear.store(!oldSentinel.expired(), std::memory_order_release);
+            return;
+        }
+        std::unique_lock<std::mutex> lock(mutex);
+        entered = true;
+        condition.notify_all();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        if (!condition.wait_until(lock, deadline, [this] { return released; })) timedOut = true;
+    }
+
+    void newConsumer(const unsigned sourceIndex)
+    {
+        lastSourceIndex.store(sourceIndex, std::memory_order_relaxed);
+        newCalls.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    bool waitEntered(const std::chrono::milliseconds limit)
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        return condition.wait_for(lock, limit, [this] { return entered; });
+    }
+
+    void release()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        released = true;
+        condition.notify_all();
+    }
+
+    OldAction oldAction = OldAction::ClearReentrantly;
+    HeliotisC4SourceController* controller = nullptr;
+    std::weak_ptr<LifetimeSentinel> oldSentinel;
+    std::atomic<int> oldLifetimeEnds{0};
+    std::atomic<int> oldCalls{0};
+    std::atomic<int> newCalls{0};
+    std::atomic<unsigned> lastSourceIndex{0U};
+    std::atomic<bool> aliveAfterReentrantClear{false};
+    std::mutex mutex;
+    std::condition_variable condition;
+    bool entered = false;
+    bool released = false;
+    bool timedOut = false;
+};
 
 class FakeBackend final : public HeliotisC4ControlBackend {
 public:
@@ -1309,6 +1388,118 @@ int main(int argc, char** argv)
         require(callable.sourceRuntimeDiagnostics(0)->delivered == 0 && callable.sourceRuntimeDiagnostics(0)->failed == 0,
                 "A new run resets diagnostics.");
         require(!callable.sourceRuntimeDiagnostics(9), "Unknown source indices are unsupported.");
+        fake::acquiring = false;
+        fake::status(heliotis::HeliotisC4Device::Status::Acquisition, false);
+    }
+    {
+        // A reentrant clear must keep the entered consumer's captures alive until it returns.
+        CallbackLifetimeProbe probe;
+        heliotis::HeliotisC4Device device(nullptr);
+        HeliotisC4SourceController controller(&device);
+        controller.setFrameContextSource(std::make_shared<GraphicsLocalFrameContextSource>());
+        heliotis::Frame frame;
+        frame.parts = {{heliotis::FramePartKind::Range, "Range", "Mono16", 1, 1, 16,
+                        std::vector<std::uint16_t>{42U}}};
+        probe.oldAction = CallbackLifetimeProbe::OldAction::ClearReentrantly;
+        probe.controller = &controller;
+        auto sentinel = std::make_shared<LifetimeSentinel>(&probe.oldLifetimeEnds);
+        probe.oldSentinel = sentinel;
+        controller.setFrameConsumer([&probe, sentinel](DeviceFrame&&, unsigned) {
+            (void)sentinel;
+            probe.oldConsumer();
+        });
+        sentinel.reset();
+        require(!probe.oldSentinel.expired(), "The controller must retain an installed frame consumer.");
+        const bool armed = controller.start();
+        require(armed, "The consumer lifetime fixture must arm a Live run.");
+        if (armed) {
+            fake::frame(heliotis::Frame(frame));
+            require(probe.oldCalls.load() == 1, "The installed consumer must receive the first frame.");
+            require(probe.aliveAfterReentrantClear.load(),
+                    "A reentrant clear destroyed the entered consumer's captures before it returned.");
+            require(probe.oldSentinel.expired() && probe.oldLifetimeEnds.load() == 1,
+                    "The cleared consumer must be released after the invocation returns.");
+
+            fake::frame(heliotis::Frame(frame));
+            require(probe.oldCalls.load() == 1 && probe.newCalls.load() == 0,
+                    "A cleared frame consumer slot must deliver nothing.");
+
+            controller.setFrameConsumer([&probe](DeviceFrame&&, unsigned sourceIndex) {
+                probe.newConsumer(sourceIndex);
+            });
+            fake::frame(heliotis::Frame(frame));
+            require(probe.newCalls.load() == 1 && probe.lastSourceIndex.load() == 0U
+                        && probe.oldCalls.load() == 1,
+                    "A replacement consumer must receive subsequent frames with source index zero.");
+
+            controller.stop();
+            fake::frame(heliotis::Frame(frame));
+            require(probe.newCalls.load() == 1 && !controller.isGrabbing(),
+                    "Stopping the run must end frame delivery without invoking the cleared slot.");
+        }
+        fake::acquiring = false;
+        fake::status(heliotis::HeliotisC4Device::Status::Acquisition, false);
+    }
+    {
+        // Replacing a consumer while an invocation is retained must neither destroy that
+        // invocation's captures nor wait for it, and the replacement owns later frames.
+        CallbackLifetimeProbe probe;
+        heliotis::HeliotisC4Device device(nullptr);
+        HeliotisC4SourceController controller(&device);
+        controller.setFrameContextSource(std::make_shared<GraphicsLocalFrameContextSource>());
+        heliotis::Frame frame;
+        frame.parts = {{heliotis::FramePartKind::Range, "Range", "Mono16", 1, 1, 16,
+                        std::vector<std::uint16_t>{42U}}};
+        probe.oldAction = CallbackLifetimeProbe::OldAction::BlockUntilReleased;
+        auto sentinel = std::make_shared<LifetimeSentinel>(&probe.oldLifetimeEnds);
+        probe.oldSentinel = sentinel;
+        controller.setFrameConsumer([&probe, sentinel](DeviceFrame&&, unsigned) {
+            (void)sentinel;
+            probe.oldConsumer();
+        });
+        sentinel.reset();
+        const bool armed = controller.start();
+        require(armed, "The overlapping consumer fixture must arm a Live run.");
+        bool entered = false;
+        std::atomic<bool> setterDone{false};
+        std::thread inFlight;
+        std::thread setter;
+        bool setterReturned = false;
+        bool aliveBeforeRelease = false;
+        if (armed) {
+            inFlight = std::thread([&frame] { fake::frame(heliotis::Frame(frame)); });
+            entered = probe.waitEntered(std::chrono::milliseconds(5000));
+            if (entered) {
+                setter = std::thread([&controller, &probe, &setterDone] {
+                    controller.setFrameConsumer([&probe](DeviceFrame&&, unsigned sourceIndex) {
+                        probe.newConsumer(sourceIndex);
+                    });
+                    setterDone.store(true, std::memory_order_release);
+                });
+                setterReturned = waitUntil([&setterDone] {
+                    return setterDone.load(std::memory_order_acquire);
+                }, std::chrono::milliseconds(2000));
+                aliveBeforeRelease = !probe.oldSentinel.expired();
+            }
+        }
+        probe.release();
+        if (setter.joinable()) setter.join();
+        if (inFlight.joinable()) inFlight.join();
+        require(entered, "The scripted frame never entered the installed consumer.");
+        require(setterReturned, "Replacing the frame consumer waited for an in-flight invocation.");
+        require(aliveBeforeRelease,
+                "Replacing the frame consumer destroyed the in-flight invocation's captures.");
+        require(!probe.timedOut, "The blocked consumer did not resume before its deadline.");
+        require(probe.oldCalls.load() == 1 && probe.newCalls.load() == 0,
+                "The retained consumer and the replacement must not both receive the in-flight frame.");
+        require(probe.oldSentinel.expired() && probe.oldLifetimeEnds.load() == 1,
+                "The replaced consumer must be released once its invocation returns.");
+        if (armed) {
+            fake::frame(heliotis::Frame(frame));
+            require(probe.newCalls.load() == 1 && probe.lastSourceIndex.load() == 0U
+                        && probe.oldCalls.load() == 1,
+                    "The replacement consumer must receive frames after the retained invocation returns.");
+        }
         fake::acquiring = false;
         fake::status(heliotis::HeliotisC4Device::Status::Acquisition, false);
     }

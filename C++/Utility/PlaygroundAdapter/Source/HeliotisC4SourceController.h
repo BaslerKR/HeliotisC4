@@ -318,7 +318,8 @@ private:
     void terminateParameterWatches(const QString& message);
 
     heliotis::HeliotisC4Device* _device = nullptr;
-    FrameConsumer _frameConsumer;
+    /** @brief Immutable slot atomically snapshotted per frame so replacement never destroys an entered call. */
+    std::shared_ptr<const FrameConsumer> _frameConsumer;
     std::atomic<bool> _isGrabbing{false};
     std::atomic<std::uint64_t> _diagnosticDelivered{0};
     std::atomic<bool> _isContinuous{false};
