@@ -1410,7 +1410,8 @@ int main(int argc, char** argv)
         });
         sentinel.reset();
         require(!probe.oldSentinel.expired(), "The controller must retain an installed frame consumer.");
-        const bool armed = controller.start();
+        controller.start();
+        const bool armed = controller.isGrabbing();
         require(armed, "The consumer lifetime fixture must arm a Live run.");
         if (armed) {
             fake::frame(heliotis::Frame(frame));
@@ -1458,7 +1459,8 @@ int main(int argc, char** argv)
             probe.oldConsumer();
         });
         sentinel.reset();
-        const bool armed = controller.start();
+        controller.start();
+        const bool armed = controller.isGrabbing();
         require(armed, "The overlapping consumer fixture must arm a Live run.");
         bool entered = false;
         std::atomic<bool> setterDone{false};
