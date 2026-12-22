@@ -32,6 +32,7 @@ std::vector<std::string> commands;
 std::atomic<int> triggers{0};
 std::atomic<int> initializations{0};
 std::atomic<bool> initSucceeds{true};
+std::atomic<int> readFeaturesDelayMs{0};
 std::atomic<bool> initCancelled{false};
 std::atomic<int> motionInitializations{0};
 std::atomic<bool> motionSucceeds{true};
@@ -56,6 +57,8 @@ bool HeliotisC4Device::isOpened() const { return fake::opened; }
 bool HeliotisC4Device::isAcquiring() const { return fake::acquiring; }
 HeliotisC4::FeatureList HeliotisC4Device::readFeatures(std::string* errorMessage) const
 {
+    if (const int delay = fake::readFeaturesDelayMs.load(); delay > 0)
+        QThread::msleep(static_cast<unsigned long>(delay));
     if (fake::acquiring) {
         if (errorMessage) *errorMessage = "armed";
         return {};
@@ -411,9 +414,11 @@ int main(int argc, char** argv)
         HeliotisC4SourceController controller(&device);
         auto* lifecycle = qobject_cast<IDeviceConnectionControl*>(&controller);
         auto* parameters = qobject_cast<IDeviceParameterControl*>(&controller);
+        auto* query = qobject_cast<IDeviceParameterQuery*>(&controller);
         auto* moduleTools = qobject_cast<IToolProvider*>(&controller);
         auto* execution = qobject_cast<IToolExecution*>(&controller);
-        require(lifecycle && parameters, "The controller must declare both host capability interfaces.");
+        require(lifecycle && parameters && query,
+                "The controller must declare its connection, parameter and query interfaces.");
         require(moduleTools && execution, "The controller must declare its module tools and execution contract.");
         const auto tools = moduleTools->toolDescriptors();
         require(tools.size() == 3 && tools.front().name == "heliotis-c4.init"
@@ -506,6 +511,211 @@ int main(int argc, char** argv)
         require(tool("live-start", connection.toStdString()).error == Lifecycle::Unavailable,
                 "Connected Live without a context source must be refused.");
         controller.setFrameContextSource(std::make_shared<GraphicsLocalFrameContextSource>());
+
+        // Optional scoped parameter queries: exact connection/scope/name, stable bounded pages,
+        // coherent inventory revision invalidation and no fallback to full-inventory queries.
+        const std::string queryGeneration = connection.toStdString();
+        const auto queryPage = [&](DeviceParameterQueryFilter filter,
+                                   std::optional<DeviceParameterQueryContinuation> continuation,
+                                   DeviceParameterResult& admission) {
+            std::optional<DeviceParameterQueryPage> page;
+            if (!query) {
+                admission = {Error::Unsupported, "missing query capability",
+                             DeviceParameterEffect::None, std::nullopt};
+                return page;
+            }
+            admission = query->requestParameterPage(std::move(filter), std::move(continuation),
+                [&](DeviceParameterQueryPage value) { page = std::move(value); });
+            if (admission.error == Error::None) {
+                require(waitFor([&] { return page.has_value(); }),
+                    "An admitted parameter query must complete.");
+            }
+            return page;
+        };
+        {
+            DeviceParameterResult admission;
+            if (query) {
+                require(query->requestParameterPage({queryGeneration, "Device", ""}, std::nullopt, {}).error
+                            == Error::InvalidArgument,
+                    "A query requires a completion callback.");
+                require(query->requestParameterPage({queryGeneration, "", "ExposureTime"}, std::nullopt,
+                            [](DeviceParameterQueryPage) {}).error == Error::InvalidArgument,
+                    "A query name requires an exact scope.");
+                const std::string tooLongName(deviceParameterQueryNameLimit + 1, 'x');
+                require(query->requestParameterPage({queryGeneration, "Device", tooLongName}, std::nullopt,
+                            [](DeviceParameterQueryPage) {}).error == Error::InvalidArgument,
+                    "A query filter name must stay bounded.");
+                require(query->requestParameterPage({"previous", "Device", ""}, std::nullopt,
+                            [](DeviceParameterQueryPage) {}).error == Error::Conflict,
+                    "A previous connection generation must be refused at query admission.");
+            }
+            auto page = queryPage({queryGeneration, "Device", ""}, std::nullopt, admission);
+            require(admission.error == Error::None && page && page->result.error == Error::None
+                        && page->connectionId == queryGeneration && page->revision != 0
+                        && page->offset == 0 && page->parameters.size() == 7 && !page->continuation,
+                "A scoped query must copy one bounded starting page for the live connection.");
+            const std::vector<std::string> expectedOrder = {"ExposureTime", "Gain", "TriggerMode",
+                "ReverseX", "DeviceUserID", "StageInit", "TriggerSoftware"};
+            if (page) {
+                std::vector<std::string> names;
+                for (const auto& descriptor : page->parameters) {
+                    names.push_back(descriptor.target.name);
+                    require(descriptor.target.connectionId == queryGeneration
+                                && descriptor.target.scope == "Device"
+                                && descriptor.target.selectors.empty()
+                                && descriptor.revision != 0,
+                        "A query page must preserve exact targets, selector context and revisions.");
+                }
+                require(names == expectedOrder,
+                    "A query page must keep stable owner order and omit untyped features.");
+                const auto exact = findParameter(page->parameters, "ExposureTime");
+                require(exact && exact->kind == DeviceParameterKind::Integer
+                            && exact->value == DeviceParameterValue{std::int64_t{4}}
+                            && exact->integerMaximum == std::optional<std::int64_t>{10}
+                            && exact->unit.empty()
+                            && exact->categoryPath == std::vector<std::string>{"Category"},
+                        "A query page must preserve access, bounds, typed values and units.");
+                const auto command = findParameter(page->parameters, "StageInit");
+                require(command && command->kind == DeviceParameterKind::Command
+                            && !command->readable && command->writable,
+                    "A query page must preserve command access semantics.");
+            }
+            const std::uint64_t baseRevision = page ? page->revision : 0;
+            auto exactFilter = queryPage({queryGeneration, "Device", "ExposureTime"}, std::nullopt, admission);
+            std::optional<DeviceParameterDescriptor> exactDescriptor;
+            if (page) exactDescriptor = findParameter(page->parameters, "ExposureTime");
+            require(admission.error == Error::None && exactFilter && exactFilter->result.error == Error::None
+                        && exactFilter->parameters.size() == 1 && exactFilter->revision == baseRevision
+                        && !exactFilter->continuation && exactDescriptor
+                        && exactFilter->parameters.front().target.connectionId == exactDescriptor->target.connectionId
+                        && exactFilter->parameters.front().target.scope == exactDescriptor->target.scope
+                        && exactFilter->parameters.front().target.name == exactDescriptor->target.name
+                        && exactFilter->parameters.front().value == exactDescriptor->value
+                        && exactFilter->parameters.front().revision == exactDescriptor->revision
+                        && exactFilter->parameters.front().unit == exactDescriptor->unit,
+                    "An exact scope/name query must return only that cached observation.");
+            for (const char* scope : {"device", "Dev", "Device/Child"}) {
+                auto empty = queryPage({queryGeneration, scope, ""}, std::nullopt, admission);
+                require(admission.error == Error::None && empty && empty->result.error == Error::None
+                            && empty->parameters.empty() && empty->revision != 0 && !empty->continuation,
+                    "Scope filtering must be exact and case-sensitive.");
+            }
+            for (const char* name : {"exposuretime", "Exposure*", "*", "Opaque"}) {
+                auto empty = queryPage({queryGeneration, "Device", name}, std::nullopt, admission);
+                require(admission.error == Error::None && empty && empty->result.error == Error::None
+                            && empty->parameters.empty() && !empty->continuation,
+                    "Name filtering must be exact, case-sensitive and literal for wildcards.");
+            }
+            auto all = queryPage({queryGeneration, "", ""}, std::nullopt, admission);
+            require(admission.error == Error::None && all && all->result.error == Error::None
+                        && all->parameters.size() == 7 && all->revision == baseRevision,
+                "An omitted scope filter must match every exact Device-scope descriptor.");
+
+            const auto savedFeatures = fake::features;
+            for (int index = 0; index < 135; ++index) {
+                const std::string name = "Page" + std::to_string(index);
+                const std::string value = std::to_string(index);
+                fake::features.push_back(feature(name.c_str(), heliotis::FeatureType::Integer, value.c_str()));
+            }
+            const DeviceParameterQueryFilter pageFilter{queryGeneration, "Device", ""};
+            auto first = queryPage(pageFilter, std::nullopt, admission);
+            require(admission.error == Error::None && first && first->result.error == Error::None
+                        && first->parameters.size() == deviceParameterQueryPageLimit
+                        && first->offset == 0 && first->revision != 0
+                        && first->continuation && first->continuation->filter == pageFilter
+                        && first->continuation->revision == first->revision
+                        && first->continuation->nextOffset == first->parameters.size(),
+                "A query must bound pages and continue at the exact next offset and revision.");
+            if (first) {
+                std::string pageError;
+                require(deviceParameterQueryPageValid(pageFilter, std::nullopt, *first, &pageError),
+                    "A module query page must satisfy the installed page validator.");
+                std::vector<std::string> pagedNames;
+                for (const auto& descriptor : first->parameters)
+                    pagedNames.push_back(descriptor.target.name);
+                std::vector<std::string> expected;
+                expected.insert(expected.end(), expectedOrder.begin(), expectedOrder.end());
+                for (int index = 0; index < 121; ++index) expected.push_back("Page" + std::to_string(index));
+                require(pagedNames == expected,
+                    "The first bounded page must preserve the full owner order.");
+            }
+            if (first && first->continuation) {
+                const auto continuation = *first->continuation;
+                auto second = queryPage(pageFilter, continuation, admission);
+                require(admission.error == Error::None && second && second->result.error == Error::None
+                            && second->offset == 128 && second->parameters.size() == 14
+                            && second->revision == first->revision && !second->continuation,
+                    "The continuation must copy only the remaining stable page.");
+                if (second) {
+                    std::string pageError;
+                    require(deviceParameterQueryPageValid(pageFilter, continuation, *second, &pageError),
+                        "A continuation query page must satisfy the installed validator.");
+                    require(second->parameters.front().target.name == "Page121"
+                                && second->parameters.back().target.name == "Page134",
+                            "The final page must keep owner order without duplicates.");
+                }
+                if (query) {
+                    auto forged = continuation;
+                    forged.revision += 1;
+                    require(query->requestParameterPage(pageFilter, forged, [](DeviceParameterQueryPage) {})
+                                .error == Error::Conflict,
+                        "A continuation with a changed revision must be refused.");
+                    forged = continuation;
+                    forged.filter.name = "ExposureTime";
+                    require(query->requestParameterPage(pageFilter, forged, [](DeviceParameterQueryPage) {})
+                                .error == Error::InvalidArgument,
+                        "A continuation bound to another filter must be refused.");
+                    forged = continuation;
+                    forged.nextOffset = 143;
+                    require(query->requestParameterPage(pageFilter, forged, [](DeviceParameterQueryPage) {})
+                                .error == Error::Conflict,
+                        "A continuation offset outside the inventory must be refused.");
+                }
+                for (auto& candidate : fake::features)
+                    if (candidate.displayName == "ReverseX") candidate.valueText = "1";
+                auto changed = queryPage(pageFilter, continuation, admission);
+                require(admission.error == Error::None && changed
+                            && changed->result.error == Error::Conflict
+                            && changed->parameters.empty() && !changed->continuation,
+                    "A continuation must fail when a leaf descriptor changed.");
+                auto fresh = queryPage(pageFilter, std::nullopt, admission);
+                require(admission.error == Error::None && fresh && fresh->result.error == Error::None
+                            && fresh->revision != first->revision
+                            && fresh->continuation.has_value(),
+                    "A changed inventory must produce a fresh coherent revision.");
+                if (fresh && fresh->continuation) {
+                    for (auto& candidate : fake::features)
+                        if (candidate.displayName == "ExposureTime") candidate.valueText = "44";
+                    controller.publishParameterSnapshot(fake::features);
+                    auto high = queryPage(pageFilter, std::nullopt, admission);
+                    require(admission.error == Error::None && high && high->continuation.has_value(),
+                        "The high-revision fixture must return a continuation page.");
+                    if (high && high->continuation) {
+                        for (auto& candidate : fake::features)
+                            if (candidate.displayName == "ReverseX") candidate.valueText = "0";
+                        auto staleLeaf = queryPage(pageFilter, high->continuation, admission);
+                        require(admission.error == Error::None && staleLeaf
+                                    && staleLeaf->result.error == Error::Conflict
+                                    && staleLeaf->parameters.empty() && !staleLeaf->continuation,
+                            "A changed leaf below the maximum per-feature revision must invalidate continuation.");
+                        auto highFresh = queryPage(pageFilter, std::nullopt, admission);
+                        require(admission.error == Error::None && highFresh
+                                    && highFresh->continuation.has_value(),
+                            "The order fixture must return a continuation page.");
+                        if (highFresh && highFresh->continuation) {
+                            std::swap(fake::features[1], fake::features[2]);
+                            auto reordered = queryPage(pageFilter, highFresh->continuation, admission);
+                            require(admission.error == Error::None && reordered
+                                        && reordered->result.error == Error::Conflict
+                                        && reordered->parameters.empty() && !reordered->continuation,
+                                "A reordered inventory must invalidate continuation without max-revision heuristics.");
+                        }
+                    }
+                }
+            }
+            fake::features = savedFeatures;
+            controller.publishParameterSnapshot(fake::features);
+        }
 
         // Parameter inventory, typed values, bounds and stable revisions.
         std::optional<DeviceParameterInventory> inventory;
@@ -1354,6 +1564,110 @@ int main(int argc, char** argv)
                 "A disconnect must end every parameter subscription explicitly.");
         require(!controller.parameterWatchesActive(),
                 "A terminal change must remove the parameter subscription.");
+    }
+    {
+        // A reconnect replaces the connection generation and coherent inventory revision.
+        const auto savedFeatures = fake::features;
+        heliotis::HeliotisC4::FeatureList manyFeatures;
+        for (int index = 0; index < 130; ++index) {
+            const std::string name = "Reconnect" + std::to_string(index);
+            const std::string value = std::to_string(index);
+            manyFeatures.push_back(feature(name.c_str(), heliotis::FeatureType::Integer, value.c_str()));
+        }
+        heliotis::HeliotisC4Device device(nullptr);
+        HeliotisC4SourceController controller(&device);
+        auto* query = qobject_cast<IDeviceParameterQuery*>(&controller);
+        require(query != nullptr, "The reconnect fixture must cast IDeviceParameterQuery.");
+        fake::features = manyFeatures;
+        fake::opened = true;
+        fake::status(heliotis::HeliotisC4Device::Status::Connection, true);
+        const QString firstConnection = controller.connectionId();
+        require(!firstConnection.isEmpty(), "The reconnect fixture must mint a first connection.");
+        const DeviceParameterQueryFilter firstFilter{firstConnection.toStdString(), "Device", ""};
+        std::optional<DeviceParameterQueryPage> firstPage;
+        if (query) {
+            const auto admission = query->requestParameterPage(firstFilter, std::nullopt,
+                [&](DeviceParameterQueryPage page) { firstPage = std::move(page); });
+            require(admission.error == Error::None && waitFor([&] { return firstPage.has_value(); })
+                        && firstPage->result.error == Error::None && firstPage->continuation.has_value(),
+                "The reconnect fixture must return a continuation page.");
+        }
+        fake::opened = false;
+        fake::status(heliotis::HeliotisC4Device::Status::Connection, false);
+        fake::opened = true;
+        fake::status(heliotis::HeliotisC4Device::Status::Connection, true);
+        const QString secondConnection = controller.connectionId();
+        require(!secondConnection.isEmpty() && secondConnection != firstConnection,
+                "Reconnect must mint a different connection generation.");
+        if (query && firstPage && firstPage->continuation) {
+            const auto oldRevision = firstPage->revision;
+            const auto oldContinuation = *firstPage->continuation;
+            std::optional<DeviceParameterQueryPage> refusedPage;
+            auto admission = query->requestParameterPage(firstFilter, oldContinuation,
+                [&](DeviceParameterQueryPage page) { refusedPage = std::move(page); });
+            require(admission.error == Error::Conflict && !refusedPage,
+                "An old-connection filter and continuation must be refused after reconnect.");
+            const DeviceParameterQueryFilter secondFilter{secondConnection.toStdString(), "Device", ""};
+            auto stale = oldContinuation;
+            stale.filter = secondFilter;
+            admission = query->requestParameterPage(secondFilter, stale,
+                [&](DeviceParameterQueryPage page) { refusedPage = std::move(page); });
+            require(admission.error == Error::Conflict && !refusedPage,
+                "A reconnected filter carrying the old revision must be refused.");
+            std::optional<DeviceParameterQueryPage> fresh;
+            admission = query->requestParameterPage(secondFilter, std::nullopt,
+                [&](DeviceParameterQueryPage page) { fresh = std::move(page); });
+            require(admission.error == Error::None && waitFor([&] { return fresh.has_value(); })
+                        && fresh->result.error == Error::None && fresh->revision != 0
+                        && fresh->connectionId == secondFilter.connectionId
+                        && fresh->revision != oldRevision && fresh->continuation.has_value(),
+                "A fresh query after reconnect must publish a new coherent inventory revision.");
+        }
+        fake::opened = false;
+        fake::status(heliotis::HeliotisC4Device::Status::Connection, false);
+        if (query) {
+            std::optional<DeviceParameterQueryPage> refusedPage;
+            const auto admission = query->requestParameterPage(
+                {secondConnection.toStdString(), "Device", ""}, std::nullopt,
+                [&](DeviceParameterQueryPage page) { refusedPage = std::move(page); });
+            require(admission.error == Error::Disconnected && !refusedPage,
+                "A query on a disconnected source must be refused at admission.");
+        }
+        fake::features = savedFeatures;
+        fake::acquiring = false;
+    }
+    {
+        // An accepted query completes once before controller destruction finishes.
+        const auto savedFeatures = fake::features;
+        std::atomic<int> completions{0};
+        std::atomic<bool> delivered{false};
+        {
+            heliotis::HeliotisC4Device device(nullptr);
+            HeliotisC4SourceController controller(&device);
+            auto* query = qobject_cast<IDeviceParameterQuery*>(&controller);
+            heliotis::FeatureDescriptor single = feature("TeardownParam", heliotis::FeatureType::Integer, "1");
+            fake::features = {single};
+            fake::readFeaturesDelayMs.store(200);
+            fake::opened = true;
+            fake::status(heliotis::HeliotisC4Device::Status::Connection, true);
+            const std::string connection = controller.connectionId().toStdString();
+            if (query) {
+                const auto admission = query->requestParameterPage({connection, "Device", ""},
+                    std::nullopt, [&](DeviceParameterQueryPage page) {
+                        delivered.store(page.result.error == DeviceParameterError::None
+                            && page.parameters.size() == 1U);
+                        completions.fetch_add(1);
+                    });
+                require(admission.error == Error::None,
+                    "A query must be admitted before controller teardown.");
+            }
+        }
+        require(completions.load() == 1 && delivered.load(),
+            "An accepted query must complete once with its copied page before destruction finishes.");
+        fake::readFeaturesDelayMs.store(0);
+        fake::features = savedFeatures;
+        fake::opened = false;
+        fake::acquiring = false;
     }
     {
         heliotis::HeliotisC4Device device(nullptr);

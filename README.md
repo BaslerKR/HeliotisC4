@@ -79,9 +79,9 @@ Set `CMAKE_BUILD_TYPE=Release` for a single-configuration generator.
 ## Application control
 
 The Playground source controller exposes the standard connection lifecycle and
-typed parameters through `IDeviceConnectionControl` and `IDeviceParameterControl`
-(Playground declares the canonical `device.*` tools), reusing the session's
-view-independent flows and the module feature channel. It also declares
+typed parameters through `IDeviceConnectionControl`, `IDeviceParameterControl`
+and `IDeviceParameterQuery` (Playground declares the canonical `device.*` tools),
+reusing the session's view-independent flows and the module feature channel. It also declares
 `heliotis-c4.init` with a typed stage-move confirmation, progress and
 cancellation through the same session path. Parameter descriptors carry the
 category tree and a preferred editor, and bounded change subscriptions publish

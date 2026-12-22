@@ -6,6 +6,7 @@
 #include "DeviceRuntime/Contract/DeviceImageDiagnostics.h"
 #include "DeviceRuntime/Contract/DeviceObservationControl.h"
 #include "DeviceRuntime/Contract/DeviceParameterControl.h"
+#include "DeviceRuntime/Contract/DeviceParameterQuery.h"
 #include "DeviceRuntime/Contract/FrameContextClient.h"
 #include "HeliotisC4System.h"
 #include "Tools/ToolProvider.h"
@@ -88,10 +89,10 @@ public:
 /** Adapts worker-owned Heliotis frames, status, tools and parameters into the host contracts. */
 class HeliotisC4SourceController final
     : public AbstractSourceController, public IDeviceConnectionControl, public IDeviceParameterControl,
-      public IDeviceObservationControl, public IFrameContextClient, public IDeviceFrameFieldDictionary,
-      public IToolProvider, public IToolExecution {
+      public IDeviceParameterQuery, public IDeviceObservationControl, public IFrameContextClient,
+      public IDeviceFrameFieldDictionary, public IToolProvider, public IToolExecution {
     Q_OBJECT
-    Q_INTERFACES(IDeviceConnectionControl IDeviceParameterControl IDeviceObservationControl IFrameContextClient IDeviceFrameFieldDictionary IToolProvider IToolExecution)
+    Q_INTERFACES(IDeviceConnectionControl IDeviceParameterControl IDeviceParameterQuery IDeviceObservationControl IFrameContextClient IDeviceFrameFieldDictionary IToolProvider IToolExecution)
 
 public:
     void setFrameContextSource(std::shared_ptr<GraphicsFrameContextSource> source) override;
@@ -174,6 +175,10 @@ public:
     /** Stops one subscription and completes after its queued delivery is discarded. */
     DeviceParameterResult releaseParameterChanges(std::string connectionId,
         std::string subscriptionId, IDeviceParameterControl::Completion completion) override;
+    /** Reads one bounded revision-bound page for an exact live connection and optional scope/name. */
+    DeviceParameterResult requestParameterPage(DeviceParameterQueryFilter filter,
+        std::optional<DeviceParameterQueryContinuation> continuation,
+        IDeviceParameterQuery::PageCompletion completion) override;
 
     /** @brief Copies the last committed compact observation snapshot. */
     std::optional<DeviceObservationSnapshot> observationSnapshot() const override;
@@ -260,6 +265,12 @@ private:
     /** Converts one feature snapshot entry and assigns its observation revision. */
     [[nodiscard]] std::optional<DeviceParameterDescriptor> observeParameter(
         const heliotis::FeatureDescriptor& feature, const std::string& connection);
+    /** Observes one complete feature list and advances the coherent inventory revision on changes. */
+    [[nodiscard]] bool observeInventory(const heliotis::HeliotisC4::FeatureList& features,
+        const std::string& connection, std::vector<DeviceParameterDescriptor>* descriptors,
+        std::uint64_t* revision);
+    /** Advances the coherent inventory revision; the caller holds `_stateMutex`. */
+    void advanceInventoryRevisionLocked() noexcept;
     /** Returns the admission code and reason when the module init action is unavailable. */
     [[nodiscard]] std::optional<std::pair<ApiErrorCode, QString>> initUnavailable() const;
     /** Builds the declared init descriptor with its current availability. */
@@ -364,6 +375,11 @@ private:
     QString _connectionId;
     std::map<std::string, DeviceParameterDescriptor> _observations;
     std::uint64_t _parameterRevision = 0;
+    /** Coherent query inventory snapshot, revision and connection, guarded by `_stateMutex`. */
+    std::vector<DeviceParameterDescriptor> _inventory;
+    std::string _inventoryConnection;
+    std::uint64_t _inventoryRevision = 0;
+    bool _inventoryInitialized = false;
     mutable std::mutex _watchMutex;
     std::map<std::string, std::shared_ptr<ParameterWatch>> _parameterWatches;
     bool _parameterDrainScheduled = false;

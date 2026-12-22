@@ -185,6 +185,10 @@ HeliotisC4SourceController::HeliotisC4SourceController(heliotis::HeliotisC4Devic
                 std::lock_guard<std::mutex> lock(_stateMutex);
                 _connectionId = active ? QUuid::createUuid().toString(QUuid::WithoutBraces) : QString();
                 _observations.clear();
+                _inventory.clear();
+                _inventoryConnection.clear();
+                _inventoryInitialized = false;
+                advanceInventoryRevisionLocked();
             }
             // A new connection generation (or its end) invalidates every cached
             // observation before the next sample can publish fresh values.
@@ -671,6 +675,43 @@ bool sameObservation(const DeviceParameterDescriptor& a, const DeviceParameterDe
             d.selectorRelations, d.producerShared);
     };
     return fields(a) == fields(b);
+}
+
+bool sameInventoryDescriptor(const DeviceParameterDescriptor& a, const DeviceParameterDescriptor& b)
+{
+    return a.target.connectionId == b.target.connectionId
+        && a.target.scope == b.target.scope
+        && a.target.name == b.target.name
+        && a.target.selectors == b.target.selectors
+        && a.revision == b.revision
+        && sameObservation(a, b);
+}
+
+bool sameInventory(const std::vector<DeviceParameterDescriptor>& a,
+                   const std::vector<DeviceParameterDescriptor>& b)
+{
+    if (a.size() != b.size()) return false;
+    for (std::size_t index = 0; index < a.size(); ++index)
+        if (!sameInventoryDescriptor(a[index], b[index])) return false;
+    return true;
+}
+
+/** Exact case-sensitive connection/scope/name match; wildcards are literal characters. */
+bool queryDescriptorMatches(const DeviceParameterDescriptor& descriptor,
+                            const DeviceParameterQueryFilter& filter)
+{
+    if (descriptor.target.connectionId != filter.connectionId
+        || descriptor.target.scope.size() > deviceParameterQueryScopeLimit
+        || descriptor.target.name.size() > deviceParameterQueryNameLimit)
+        return false;
+    if (!filter.scope.empty() && descriptor.target.scope != filter.scope) return false;
+    if (!filter.name.empty() && descriptor.target.name != filter.name) return false;
+    return true;
+}
+
+void advanceBoundedRevision(std::uint64_t& revision) noexcept
+{
+    if (++revision == 0) revision = 1;
 }
 
 template <class Callback, class Value>
@@ -1838,12 +1879,42 @@ std::optional<DeviceParameterDescriptor> HeliotisC4SourceController::observePara
     result.producerShared = false;
 
     std::lock_guard<std::mutex> lock(_stateMutex);
+    if (connection.empty() || _connectionId.toStdString() != connection) return std::nullopt;
     const auto key = connection + "/" + kParameterScope + "/" + feature.displayName;
     const auto previous = _observations.find(key);
     result.revision = previous != _observations.end() && sameObservation(previous->second, result)
         ? previous->second.revision : ++_parameterRevision;
     _observations[key] = result;
     return result;
+}
+
+void HeliotisC4SourceController::advanceInventoryRevisionLocked() noexcept
+{
+    advanceBoundedRevision(_inventoryRevision);
+}
+
+bool HeliotisC4SourceController::observeInventory(const heliotis::HeliotisC4::FeatureList& features,
+    const std::string& connection, std::vector<DeviceParameterDescriptor>* descriptors,
+    std::uint64_t* revision)
+{
+    std::vector<DeviceParameterDescriptor> observed;
+    observed.reserve(features.size());
+    for (const auto& feature : features) {
+        if (auto descriptor = observeParameter(feature, connection))
+            observed.push_back(std::move(*descriptor));
+    }
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (connection.empty() || _connectionId.toStdString() != connection) return false;
+    if (!_inventoryInitialized || _inventoryConnection != connection
+        || !sameInventory(_inventory, observed)) {
+        _inventory = observed;
+        _inventoryConnection = connection;
+        _inventoryInitialized = true;
+        advanceInventoryRevisionLocked();
+    }
+    if (revision) *revision = _inventoryRevision;
+    if (descriptors) *descriptors = std::move(observed);
+    return true;
 }
 
 DeviceParameterResult HeliotisC4SourceController::requestParameters(InventoryCompletion completion)
@@ -1862,10 +1933,12 @@ DeviceParameterResult HeliotisC4SourceController::requestParameters(InventoryCom
             if (!error.empty()) {
                 inventory.result = parameterFailure(ParameterError::BackendFailure, error);
             } else {
-                for (const auto& feature : features) {
-                    if (auto descriptor = observeParameter(feature, connection)) {
-                        inventory.parameters.push_back(std::move(*descriptor));
-                    }
+                std::vector<DeviceParameterDescriptor> descriptors;
+                if (!observeInventory(features, connection, &descriptors, nullptr)) {
+                    inventory.result = parameterFailure(ParameterError::Conflict,
+                        "Connection generation is not active.");
+                } else {
+                    inventory.parameters = std::move(descriptors);
                 }
             }
         } catch (const std::exception& error) {
@@ -1878,6 +1951,128 @@ DeviceParameterResult HeliotisC4SourceController::requestParameters(InventoryCom
         _parameterBusy.store(false);
         emit controlChanged();
         completeParameter(completion, std::move(inventory));
+    });
+    return {};
+}
+
+DeviceParameterResult HeliotisC4SourceController::requestParameterPage(
+    DeviceParameterQueryFilter filter, std::optional<DeviceParameterQueryContinuation> continuation,
+    IDeviceParameterQuery::PageCompletion completion)
+{
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (!completion)
+        return parameterFailure(ParameterError::InvalidArgument, "A completion is required.");
+    std::string reason;
+    if (!deviceParameterQueryRequestValid(filter, continuation, &reason)) {
+        return parameterFailure(ParameterError::InvalidArgument,
+            reason.empty() ? "The parameter query request is invalid." : reason);
+    }
+    const auto admission = parameterAdmission(false);
+    if (admission.error != ParameterError::None) return admission;
+    if (filter.connectionId != connectionId().toStdString()) {
+        return parameterFailure(ParameterError::Conflict, "Connection generation is not active.");
+    }
+    if (continuation) {
+        bool valid = false;
+        {
+            std::lock_guard<std::mutex> lock(_stateMutex);
+            if (_inventoryInitialized && _inventoryConnection == filter.connectionId
+                && _inventoryRevision == continuation->revision) {
+                std::uint64_t matches = 0;
+                for (const auto& descriptor : _inventory)
+                    if (queryDescriptorMatches(descriptor, filter)) ++matches;
+                valid = continuation->nextOffset <= matches;
+            }
+        }
+        if (!valid) {
+            return parameterFailure(ParameterError::Conflict,
+                "The query continuation is stale or outside the inventory.");
+        }
+    }
+    _parameterBusy.store(true);
+    emit controlChanged();
+    const std::string connection = filter.connectionId;
+    _parameterWork = QtConcurrent::run([this, connection, filter = std::move(filter),
+                                        continuation = std::move(continuation),
+                                        completion = std::move(completion)] {
+        DeviceParameterQueryPage page;
+        page.connectionId = filter.connectionId;
+        try {
+            if (!_device) {
+                page.result = parameterFailure(ParameterError::Disconnected,
+                    "Device is disconnected.");
+            } else {
+                std::string error;
+                const auto features = _device->readFeatures(&error);
+                if (!error.empty()) {
+                    page.result = parameterFailure(ParameterError::BackendFailure, error);
+                } else {
+                    std::vector<DeviceParameterDescriptor> inventory;
+                    std::uint64_t revision = 0;
+                    if (!observeInventory(features, connection, &inventory, &revision)) {
+                        page.result = parameterFailure(ParameterError::Conflict,
+                            "Connection generation is not active.");
+                    } else if (continuation && continuation->revision != revision) {
+                        page.result = parameterFailure(ParameterError::Conflict,
+                            "The query continuation revision is stale.");
+                    } else {
+                        const std::uint64_t offset = continuation ? continuation->nextOffset : 0;
+                        std::uint64_t matches = 0;
+                        for (const auto& descriptor : inventory)
+                            if (queryDescriptorMatches(descriptor, filter)) ++matches;
+                        if (offset > matches) {
+                            page.result = parameterFailure(ParameterError::Conflict,
+                                "The query continuation offset is outside the inventory.");
+                        } else {
+                            page.revision = revision;
+                            page.offset = offset;
+                            std::uint64_t matched = 0;
+                            for (const auto& descriptor : inventory) {
+                                if (!queryDescriptorMatches(descriptor, filter)) continue;
+                                if (matched >= offset
+                                    && page.parameters.size() < deviceParameterQueryPageLimit) {
+                                    page.parameters.push_back(descriptor);
+                                }
+                                ++matched;
+                            }
+                            const std::uint64_t nextOffset =
+                                offset + static_cast<std::uint64_t>(page.parameters.size());
+                            if (nextOffset < matches) {
+                                DeviceParameterQueryContinuation next;
+                                next.filter = filter;
+                                next.revision = revision;
+                                next.nextOffset = nextOffset;
+                                page.continuation = std::move(next);
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (const std::exception& exception) {
+            page = DeviceParameterQueryPage{};
+            page.connectionId = filter.connectionId;
+            page.result = parameterFailure(ParameterError::BackendFailure, exception.what());
+        } catch (...) {
+            page = DeviceParameterQueryPage{};
+            page.connectionId = filter.connectionId;
+            page.result = parameterFailure(ParameterError::BackendFailure,
+                "Unexpected parameter query failure.");
+        }
+        std::string pageReason;
+        if (!deviceParameterQueryPageValid(filter, continuation, page, &pageReason)) {
+            DeviceParameterQueryPage rejected;
+            rejected.connectionId = filter.connectionId;
+            rejected.result = parameterFailure(ParameterError::BackendFailure,
+                pageReason.empty() ? "The parameter query page is invalid." : pageReason);
+            page = std::move(rejected);
+        }
+        _parameterBusy.store(false);
+        emit controlChanged();
+        try {
+            if (completion) completion(std::move(page));
+        } catch (...) {
+            qWarning().noquote() << "[Heliotis C4] Parameter query consumer callback threw.";
+        }
     });
     return {};
 }
@@ -2185,6 +2380,16 @@ DeviceParameterResult HeliotisC4SourceController::requestParameterChanges(
             emit controlChanged();
             return;
         }
+        std::vector<DeviceParameterDescriptor> descriptors;
+        if (failure.isEmpty()
+            && !observeInventory(features, watch->connectionId, &descriptors, nullptr)) {
+            failure = QStringLiteral("Connection generation is not active.");
+        }
+        if (!watch->active.load()) {
+            _parameterBusy.store(false);
+            emit controlChanged();
+            return;
+        }
         if (!failure.isEmpty()) {
             watch->active.store(false);
             DeviceParameterChange terminal;
@@ -2203,14 +2408,9 @@ DeviceParameterResult HeliotisC4SourceController::requestParameterChanges(
             emit controlChanged();
             return;
         }
-        std::vector<DeviceParameterDescriptor> descriptors;
         std::uint64_t revision = 0;
-        for (const auto& feature : features) {
-            if (auto descriptor = observeParameter(feature, watch->connectionId)) {
-                revision = std::max(revision, descriptor->revision);
-                descriptors.push_back(std::move(*descriptor));
-            }
-        }
+        for (const auto& descriptor : descriptors)
+            revision = std::max(revision, descriptor.revision);
         bool queued = false;
         {
             std::lock_guard<std::mutex> lock(_watchMutex);
@@ -2275,13 +2475,10 @@ void HeliotisC4SourceController::publishParameterSnapshot(
     const std::string connection = connectionId().toStdString();
     if (connection.empty()) return;
     std::vector<DeviceParameterDescriptor> descriptors;
+    if (!observeInventory(features, connection, &descriptors, nullptr)) return;
     std::uint64_t revision = 0;
-    for (const auto& feature : features) {
-        if (auto descriptor = observeParameter(feature, connection)) {
-            revision = std::max(revision, descriptor->revision);
-            descriptors.push_back(std::move(*descriptor));
-        }
-    }
+    for (const auto& descriptor : descriptors)
+        revision = std::max(revision, descriptor.revision);
 
     bool queued = false;
     {

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Implement `IDeviceParameterQuery/1.0` with exact live-connection, case-sensitive scope and optional exact name filtering, stable bounded pages, coherent inventory revision invalidation on changes and reconnect, and no full-inventory fallback.
+
 - Publish checked immutable capture metadata and the matching revision-2 package-scoped frame field dictionary on each DeviceFrame: preserve native ChunkFrameID, ChunkTimestamp and the acquisition sequence with the correct multipart capture, omit absent native facts, retain valid zero, and keep existing frameSeq and sourceIndex semantics.
 
 - Deliver the frame payload and producer sequence through DeviceFrame in the device adapter. Retain an active frame callback until it returns when the consumer is cleared or replaced.
