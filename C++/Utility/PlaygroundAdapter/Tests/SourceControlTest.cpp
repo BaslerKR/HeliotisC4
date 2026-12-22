@@ -11,7 +11,9 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <iostream>
 #include <memory>
@@ -185,6 +187,23 @@ bool HeliotisC4Device::deregisterStatusCallback(CallbackId)
     return true;
 }
 } // namespace heliotis
+
+/** Test-only access to the inventory revision boundary; not part of the production contract. */
+struct HeliotisC4SourceControllerTestAccess {
+    static void setInventoryRevision(HeliotisC4SourceController& controller,
+        const std::uint64_t revision, const bool exhausted)
+    {
+        std::lock_guard<std::mutex> lock(controller._stateMutex);
+        controller._inventoryRevision = revision;
+        controller._inventoryRevisionExhausted = exhausted;
+    }
+
+    static std::uint64_t inventoryRevision(HeliotisC4SourceController& controller)
+    {
+        std::lock_guard<std::mutex> lock(controller._stateMutex);
+        return controller._inventoryRevision;
+    }
+};
 
 namespace {
 
@@ -665,6 +684,13 @@ int main(int argc, char** argv)
                     require(query->requestParameterPage(pageFilter, forged, [](DeviceParameterQueryPage) {})
                                 .error == Error::InvalidArgument,
                         "A continuation bound to another filter must be refused.");
+                    forged = continuation;
+                    forged.nextOffset = 142;
+                    std::optional<DeviceParameterQueryPage> exactEndPage;
+                    require(query->requestParameterPage(pageFilter, forged,
+                                [&](DeviceParameterQueryPage page) { exactEndPage = std::move(page); })
+                                .error == Error::Conflict && !exactEndPage,
+                        "A continuation at the exact match count must be refused at admission.");
                     forged = continuation;
                     forged.nextOffset = 143;
                     require(query->requestParameterPage(pageFilter, forged, [](DeviceParameterQueryPage) {})
@@ -1667,6 +1693,73 @@ int main(int argc, char** argv)
         fake::readFeaturesDelayMs.store(0);
         fake::features = savedFeatures;
         fake::opened = false;
+        fake::acquiring = false;
+    }
+    {
+        // A saturated inventory revision must fail closed without wrapping or resetting.
+        const auto savedFeatures = fake::features;
+        heliotis::HeliotisC4Device device(nullptr);
+        HeliotisC4SourceController controller(&device);
+        auto* query = qobject_cast<IDeviceParameterQuery*>(&controller);
+        heliotis::FeatureDescriptor single = feature("WrapParam", heliotis::FeatureType::Integer, "1");
+        fake::features = {single};
+        fake::opened = true;
+        fake::status(heliotis::HeliotisC4Device::Status::Connection, true);
+        const std::string connection = controller.connectionId().toStdString();
+        const DeviceParameterQueryFilter filter{connection, "Device", ""};
+        std::optional<DeviceParameterQueryPage> empty;
+        if (query) {
+            const auto admission = query->requestParameterPage({connection, "Device", "Missing"},
+                std::nullopt, [&](DeviceParameterQueryPage page) { empty = std::move(page); });
+            require(admission.error == Error::None && waitFor([&] { return empty.has_value(); })
+                        && empty->result.error == Error::None && empty->parameters.empty()
+                        && empty->revision != 0 && !empty->continuation,
+                "An initial empty query must still succeed.");
+        }
+        HeliotisC4SourceControllerTestAccess::setInventoryRevision(controller,
+            std::numeric_limits<std::uint64_t>::max() - 1, false);
+        for (auto& candidate : fake::features)
+            if (candidate.displayName == "WrapParam") candidate.valueText = "2";
+        std::optional<DeviceParameterQueryPage> exhaustedPage;
+        if (query) {
+            const auto admission = query->requestParameterPage(filter, std::nullopt,
+                [&](DeviceParameterQueryPage page) { exhaustedPage = std::move(page); });
+            require(admission.error == Error::None && waitFor([&] { return exhaustedPage.has_value(); })
+                        && exhaustedPage->result.error == Error::BackendFailure
+                        && exhaustedPage->parameters.empty() && !exhaustedPage->continuation,
+                "An inventory revision overflow must fail closed with BackendFailure.");
+        }
+        require(HeliotisC4SourceControllerTestAccess::inventoryRevision(controller)
+                    == std::numeric_limits<std::uint64_t>::max(),
+            "The exhausted inventory revision must not wrap to one.");
+        if (query) {
+            bool called = false;
+            require(query->requestParameterPage(filter, std::nullopt,
+                        [&](DeviceParameterQueryPage) { called = true; }).error
+                        == Error::BackendFailure && !called,
+                "Repeated queries after revision exhaustion must fail closed at admission.");
+            fake::opened = false;
+            fake::status(heliotis::HeliotisC4Device::Status::Connection, false);
+            fake::opened = true;
+            fake::status(heliotis::HeliotisC4Device::Status::Connection, true);
+            const std::string reconnected = controller.connectionId().toStdString();
+            require(query->requestParameterPage({reconnected, "Device", ""}, std::nullopt,
+                        [&](DeviceParameterQueryPage) { called = true; }).error
+                        == Error::BackendFailure && !called,
+                "Reconnect must not reset or reuse an exhausted inventory revision.");
+            require(HeliotisC4SourceControllerTestAccess::inventoryRevision(controller)
+                        == std::numeric_limits<std::uint64_t>::max(),
+                "Reconnect must preserve the exhausted inventory revision.");
+            HeliotisC4SourceControllerTestAccess::setInventoryRevision(controller,
+                std::numeric_limits<std::uint64_t>::max(), false);
+            require(query->requestParameterPage({reconnected, "Device", ""}, std::nullopt,
+                        [&](DeviceParameterQueryPage) { called = true; }).error
+                        == Error::BackendFailure && !called,
+                "A maximum revision must fail closed at query admission.");
+        }
+        fake::opened = false;
+        fake::status(heliotis::HeliotisC4Device::Status::Connection, false);
+        fake::features = savedFeatures;
         fake::acquiring = false;
     }
     {

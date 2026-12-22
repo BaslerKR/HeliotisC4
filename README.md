@@ -85,8 +85,11 @@ reusing the session's view-independent flows and the module feature channel. It 
 `heliotis-c4.init` with a typed stage-move confirmation, progress and
 cancellation through the same session path. Parameter descriptors carry the
 category tree and a preferred editor, and bounded change subscriptions publish
-snapshots and deltas. The session keeps acquisition-error routing, the
-reconnect-required latch and periodic diagnostics sampling without a view. Existing widget favourites are dropped; the Host panel uses its package-level
+snapshots and deltas. Scoped parameter queries use ordered keys and revisions
+for coherent invalidation, refuse continuations at or beyond the matching end
+and fail closed when the inventory revision is exhausted. The session keeps
+acquisition-error routing, the reconnect-required latch and periodic diagnostics
+sampling without a view. Existing widget favourites are dropped; the Host panel uses its package-level
 `Plugins/heliotis-c4/Favorites` namespace.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#application-control-boundary).
 

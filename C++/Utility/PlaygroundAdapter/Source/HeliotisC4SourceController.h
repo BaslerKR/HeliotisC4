@@ -234,6 +234,22 @@ private:
     struct StageInitToolCall;
     struct LightToolCall;
     struct ParameterWatch;
+    /** Lightweight ordered query inventory identity and observation revision per descriptor. */
+    struct InventoryEntry {
+        std::string connectionId;
+        std::string scope;
+        std::string name;
+        std::vector<DeviceParameterSelector> selectors;
+        std::uint64_t revision = 0;
+
+        bool operator==(const InventoryEntry& other) const
+        {
+            return connectionId == other.connectionId && scope == other.scope
+                && name == other.name && selectors == other.selectors
+                && revision == other.revision;
+        }
+    };
+    friend struct HeliotisC4SourceControllerTestAccess;
 
     /** Applies one controller mode and reports synchronous arm acceptance. */
     [[nodiscard]] bool startAcquisition(heliotis::HeliotisC4Device::AcquisitionMode mode);
@@ -268,8 +284,8 @@ private:
     /** Observes one complete feature list and advances the coherent inventory revision on changes. */
     [[nodiscard]] bool observeInventory(const heliotis::HeliotisC4::FeatureList& features,
         const std::string& connection, std::vector<DeviceParameterDescriptor>* descriptors,
-        std::uint64_t* revision);
-    /** Advances the coherent inventory revision; the caller holds `_stateMutex`. */
+        std::uint64_t* revision, bool* revisionExhausted);
+    /** Advances the coherent inventory revision without wrapping; the caller holds `_stateMutex`. */
     void advanceInventoryRevisionLocked() noexcept;
     /** Returns the admission code and reason when the module init action is unavailable. */
     [[nodiscard]] std::optional<std::pair<ApiErrorCode, QString>> initUnavailable() const;
@@ -375,10 +391,11 @@ private:
     QString _connectionId;
     std::map<std::string, DeviceParameterDescriptor> _observations;
     std::uint64_t _parameterRevision = 0;
-    /** Coherent query inventory snapshot, revision and connection, guarded by `_stateMutex`. */
-    std::vector<DeviceParameterDescriptor> _inventory;
+    /** Coherent query inventory keys/revision and connection, guarded by `_stateMutex`. */
+    std::vector<InventoryEntry> _inventory;
     std::string _inventoryConnection;
     std::uint64_t _inventoryRevision = 0;
+    bool _inventoryRevisionExhausted = false;
     bool _inventoryInitialized = false;
     mutable std::mutex _watchMutex;
     std::map<std::string, std::shared_ptr<ParameterWatch>> _parameterWatches;
