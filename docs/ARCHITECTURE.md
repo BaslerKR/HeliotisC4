@@ -76,6 +76,12 @@ Parameter descriptors carry the SDK category path so the Host panel can build it
 
 Every converted frame forms one `0:0` cohort, following the GenTL adapter id scheme. The typed Range part, or the first displayable raw part, becomes `range.0:0.<part index>` with intensity and confidence auxiliary channels. Every integer `Intensity`-class part also becomes an image `image.0:0.<part index>`: 8-bit sources become Mono8 and wider sources Mono16 with LSB-aligned declared bits. Images keep unscaled sensor codes and declare no registration edge; consumers resolve the range through the shared group. `RectifiedC` ranges are UniformPhysical, so GraphicsEngine derives point clouds and surfaces; `CalibratedC` stays a PixelGrid height map. Floating intensity parts remain range channels only.
 
+## Frame Metadata
+
+The adapter publishes one `DeviceFrame` per converted capture: the owned `GraphicsFrame` payload, the existing acquisition sequence in `frameSeq`, an immutable checked `DeviceFrameMetadata` block, and the immutable `DeviceFrameFieldDictionary` snapshot it is interpreted with. `HeliotisC4SourceController` implements `IDeviceFrameFieldDictionary/1.0` and returns the revision-2 dictionary scoped to package id `heliotis-c4`.
+
+The dictionary fixes the standard `capture.frameId` and `capture.timestampTicks` fields and the package-scoped vendor field `heliotis.acquisitionSequence`. The copy step records `ChunkFrameID` as the optional native frame ID and `ChunkTimestamp` as the optional nanosecond timestamp; `capture.timestampTicks` records that value with one tick per nanosecond. Both keep valid zero and stay absent when the chunk is missing or negative, and no host timestamp or frame ID is synthesized from a counter or clock. The acquisition sequence is the existing per-capture sequence assigned by the acquisition worker, retained including zero. The metadata, dictionary and multipart parts or anomalies are built from the same capture and stay owned after the source frame and SDK buffer are gone. `sourceIndex` remains the separate callback argument and `frameSeq` keeps its existing meaning.
+
 ## Acquisition Boundary
 
 The required C API order is:

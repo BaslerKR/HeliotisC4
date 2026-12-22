@@ -1,4 +1,5 @@
 #include "HeliotisC4PluginSession.h"
+#include "HeliotisFrameMetadata.h"
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -181,7 +182,9 @@ heliotis::Frame validFrame()
 {
     heliotis::Frame frame;
     frame.sequence = 1;
-    frame.frameId = "h8-1";
+    frame.frameId = "7";
+    frame.nativeFrameId = 7U;
+    frame.timestampNs = 0U;
     frame.parts = {{
         heliotis::FramePartKind::Range,
         "Range",
@@ -210,6 +213,7 @@ int main(int argc, char** argv)
 
     QString title;
     int delivered = 0;
+    std::optional<DeviceFrame> deliveredFrame;
     {
         HeliotisC4PluginSession session(nullptr,
             std::make_unique<heliotis::HeliotisC4Device>(nullptr),
@@ -217,7 +221,21 @@ int main(int argc, char** argv)
         session.setTitleChangedCallback([&](const QString& value) { title = value; });
         auto* controller = static_cast<HeliotisC4SourceController*>(session.sourceController());
         require(controller != nullptr, "The session must expose its source controller.");
-        controller->setFrameConsumer([&](DeviceFrame&&, unsigned) { ++delivered; });
+        controller->setFrameConsumer([&](DeviceFrame&& frame, unsigned) {
+            ++delivered;
+            deliveredFrame = std::move(frame);
+        });
+        auto* dictionaryProvider = qobject_cast<IDeviceFrameFieldDictionary*>(controller);
+        require(dictionaryProvider != nullptr,
+            "The controller must provide its package-scoped frame field dictionary.");
+        if (dictionaryProvider) {
+            const auto dictionary = dictionaryProvider->frameFieldDictionary();
+            std::string dictionaryError;
+            require(deviceFrameFieldDictionaryValid(dictionary, &dictionaryError)
+                    && dictionary.revision() == 2
+                    && dictionary.packageId() == "heliotis-c4",
+                "The provided frame field dictionary must be the validated Heliotis revision.");
+        }
 
         // A refused start must publish the observed inactive state so a worker proxy does not
         // keep its optimistic active state (the same rule as Gocator).
@@ -376,6 +394,21 @@ int main(int argc, char** argv)
         require(delivered == 0, "A late callback from the stopped Live run must be ignored.");
         fake::frame(validFrame());
         require(waitFor([&] { return delivered == 1; }), "Single must deliver its converted frame.");
+        if (deliveredFrame) {
+            DeviceFrameMetadataReader reader;
+            std::string metadataError;
+            std::uint64_t value = 0;
+            require(DeviceFrameMetadataReader::open(deliveredFrame->metadata,
+                        deliveredFrame->frameFieldDictionary, &reader, &metadataError)
+                    && deliveredFrame->frameSeq == 1U
+                    && reader.readUInt64(deviceFrameFieldCaptureFrameId, &value) && value == 7U
+                    && reader.readUInt64(deviceFrameFieldCaptureTimestampTicks, &value) && value == 0U
+                    && reader.readUInt64(heliotis::heliotisFrameFieldAcquisitionSequence, &value)
+                    && value == 1U,
+                "A delivered frame must carry its checked metadata and matching dictionary.");
+        } else {
+            require(false, "The delivered frame must expose its capture metadata.");
+        }
         fake::status(heliotis::HeliotisC4Device::Status::Acquisition, false);
         fake::acquiring = false;
         require(waitFor([&] { return singleDone; }), "Single must complete after acquisition stops.");

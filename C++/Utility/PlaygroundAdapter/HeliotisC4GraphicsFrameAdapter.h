@@ -1,6 +1,7 @@
 #pragma once
 
 #include "HeliotisC4.h"
+#include "DeviceRuntime/Contract/DeviceFrame.h"
 #include "engine/GraphicsFrameAdapter.h"
 #include "engine/GraphicsImageWriter.h"
 
@@ -94,6 +95,17 @@ public:
 
     /** Converts using the source and cancellation fence bound to one acquisition. */
     [[nodiscard]] std::optional<GraphicsFrame> convertForRun(
+        const Frame& frame, const GraphicsFrameRequest& request,
+        GraphicsFrameContextSource& source, const std::atomic<bool>& cancelled,
+        GraphicsFrameError& storageError, HeliotisRangeRejection& rangeRejection,
+        HeliotisImageRejection& imageRejection,
+        HeliotisFrameAnomalies* anomalies = nullptr) const;
+
+    /**
+     * Converts one capture and pairs the payload with its checked immutable
+     * metadata and matching frame field dictionary on one DeviceFrame.
+     */
+    [[nodiscard]] std::optional<DeviceFrame> convertDeviceFrameForRun(
         const Frame& frame, const GraphicsFrameRequest& request,
         GraphicsFrameContextSource& source, const std::atomic<bool>& cancelled,
         GraphicsFrameError& storageError, HeliotisRangeRejection& rangeRejection,

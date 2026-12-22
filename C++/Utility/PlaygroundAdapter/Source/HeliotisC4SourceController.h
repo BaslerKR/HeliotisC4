@@ -2,6 +2,7 @@
 
 #include "DeviceRuntime/Contract/AbstractSourceController.h"
 #include "DeviceRuntime/Contract/DeviceConnectionControl.h"
+#include "DeviceRuntime/Contract/DeviceFrameFieldDictionary.h"
 #include "DeviceRuntime/Contract/DeviceImageDiagnostics.h"
 #include "DeviceRuntime/Contract/DeviceObservationControl.h"
 #include "DeviceRuntime/Contract/DeviceParameterControl.h"
@@ -87,12 +88,14 @@ public:
 /** Adapts worker-owned Heliotis frames, status, tools and parameters into the host contracts. */
 class HeliotisC4SourceController final
     : public AbstractSourceController, public IDeviceConnectionControl, public IDeviceParameterControl,
-      public IDeviceObservationControl, public IFrameContextClient, public IToolProvider, public IToolExecution {
+      public IDeviceObservationControl, public IFrameContextClient, public IDeviceFrameFieldDictionary,
+      public IToolProvider, public IToolExecution {
     Q_OBJECT
-    Q_INTERFACES(IDeviceConnectionControl IDeviceParameterControl IDeviceObservationControl IFrameContextClient IToolProvider IToolExecution)
+    Q_INTERFACES(IDeviceConnectionControl IDeviceParameterControl IDeviceObservationControl IFrameContextClient IDeviceFrameFieldDictionary IToolProvider IToolExecution)
 
 public:
     void setFrameContextSource(std::shared_ptr<GraphicsFrameContextSource> source) override;
+    DeviceFrameFieldDictionary frameFieldDictionary() const override;
     using TargetsCompletion = IDeviceConnectionControl::TargetsCompletion;
     /** @brief Copies one discovered device list as the typed target catalog. */
     [[nodiscard]] static DeviceConnectionTargets catalogTargets(
@@ -229,8 +232,8 @@ private:
 
     /** Applies one controller mode and reports synchronous arm acceptance. */
     [[nodiscard]] bool startAcquisition(heliotis::HeliotisC4Device::AcquisitionMode mode);
-    /** Forwards one module-owned GraphicsFrame to the session consumer. */
-    void handleFrame(GraphicsFrame&& frame, unsigned int sourceIndex);
+    /** Forwards one module-owned DeviceFrame to the session consumer. */
+    void handleFrame(DeviceFrame&& frame, unsigned int sourceIndex);
     /** Publishes one observed range rejection with the fixed host enum and numeric fields. */
     void reportRangeRejection(const heliotis::HeliotisRangeRejection& rejection) noexcept;
     /** Publishes one observed integer image rejection with the fixed host enum and numeric fields. */

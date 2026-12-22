@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Publish checked immutable capture metadata and the matching revision-2 package-scoped frame field dictionary on each DeviceFrame: preserve native ChunkFrameID, ChunkTimestamp and the acquisition sequence with the correct multipart capture, omit absent native facts, retain valid zero, and keep existing frameSeq and sourceIndex semantics.
+
 - Deliver the frame payload and producer sequence through DeviceFrame in the device adapter. Retain an active frame callback until it returns when the consumer is cleared or replaced.
 
 - Remove the retired feature widget's unused settings-path storage while keeping the optional settings receiver.

@@ -132,10 +132,15 @@ struct Scan3dGeometry {
 };
 
 struct Frame {
+    /** Acquisition sequence assigned by the acquisition worker for this received capture. */
     std::uint64_t sequence = 0;
+    /** Textual frame ID derived from ChunkFrameID for GraphicsEngine metadata. */
     std::string frameId;
+    /** Native ChunkFrameID when the SDK reported a non-negative integer; zero is valid. */
+    std::optional<std::uint64_t> nativeFrameId;
     std::vector<FramePart> parts;
     std::optional<Scan3dGeometry> scan3dGeometry;
+    /** Native ChunkTimestamp in nanoseconds when the SDK reported a non-negative integer. */
     std::optional<std::uint64_t> timestampNs;
     /** Deviations seen while copying the SDK buffer; the frame was fitted, not rejected. */
     HeliotisFrameAnomalies anomalies;

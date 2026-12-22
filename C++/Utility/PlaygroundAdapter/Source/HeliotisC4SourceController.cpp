@@ -3,6 +3,7 @@
 
 #include "Utility/PlaygroundAdapter/HeliotisGraphicsFrameStream.h"
 #include "Utility/PlaygroundAdapter/HeliotisC4GraphicsFrameAdapter.h"
+#include "Utility/PlaygroundAdapter/HeliotisFrameMetadata.h"
 #include "DeviceRuntime/Contract/DeviceFrame.h"
 
 #include <QByteArray>
@@ -245,7 +246,7 @@ HeliotisC4SourceController::HeliotisC4SourceController(heliotis::HeliotisC4Devic
     }
     _graphicsStream = std::make_unique<heliotis::HeliotisGraphicsFrameStream>(
         _device,
-        [this](GraphicsFrame&& frame, const unsigned int sourceIndex) {
+        [this](DeviceFrame&& frame, const unsigned int sourceIndex) {
             handleFrame(std::move(frame), sourceIndex);
         },
         [this]() {
@@ -271,6 +272,11 @@ HeliotisC4SourceController::HeliotisC4SourceController(heliotis::HeliotisC4Devic
 void HeliotisC4SourceController::setFrameContextSource(std::shared_ptr<GraphicsFrameContextSource> source)
 {
     if (_graphicsStream) _graphicsStream->setFrameContextSource(std::move(source));
+}
+
+DeviceFrameFieldDictionary HeliotisC4SourceController::frameFieldDictionary() const
+{
+    return heliotis::heliotisFrameFieldDictionary();
 }
 
 HeliotisC4SourceController::~HeliotisC4SourceController()
@@ -450,22 +456,19 @@ void HeliotisC4SourceController::reportImageRejection(
     _imageRejectionSink(observation);
 }
 
-void HeliotisC4SourceController::handleFrame(GraphicsFrame&& payload, const unsigned int sourceIndex)
+void HeliotisC4SourceController::handleFrame(DeviceFrame&& frame, const unsigned int sourceIndex)
 {
     const std::uint64_t armFrameCount = _framesInCurrentAcquisition.fetch_add(1) + 1;
     const bool sampledDiagnostics = !_isContinuous.load()
         || armFrameCount <= 3 || armFrameCount % 100 == 0;
     if (sampledDiagnostics) {
-        qInfo().noquote() << "[Heliotis C4] Delivering GraphicsFrame"
-                          << payload.metadata().frameIndex
+        qInfo().noquote() << "[Heliotis C4] Delivering DeviceFrame"
+                          << frame.payload.metadata().frameIndex
                           << "armFrameCount=" << armFrameCount
-                          << "range=" << payload.hasRangeFrame();
+                          << "range=" << frame.payload.hasRangeFrame();
     }
     const auto consumer = std::atomic_load(&_frameConsumer);
     if (!consumer) return;
-    DeviceFrame frame;
-    frame.payload = std::move(payload);
-    frame.frameSeq = frame.payload.metadata().frameIndex;
     (*consumer)(std::move(frame), sourceIndex);
     _deliveredFrames.fetch_add(1);
     _diagnosticDelivered.fetch_add(1);

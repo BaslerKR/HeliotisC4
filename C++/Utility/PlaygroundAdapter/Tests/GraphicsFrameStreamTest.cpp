@@ -1,9 +1,13 @@
+#include "HeliotisFrameMetadata.h"
 #include "HeliotisGraphicsFrameStream.h"
 #include "HeliotisC4System.h"
+#include "DeviceRuntime/Contract/DeviceFrameMetadata.h"
 #include "TrackedContextSource.h"
 
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -36,9 +40,9 @@ int main()
     bool receiptPrecedesDelivery = true;
     {
         heliotis::HeliotisGraphicsFrameStream stream(&device,
-            [&](GraphicsFrame&& frame, unsigned int sourceIndex) {
+            [&](DeviceFrame&& frame, unsigned int sourceIndex) {
                 receiptPrecedesDelivery = receiptPrecedesDelivery
-                    && receipts > deliveries && frame.hasRangeFrame() && sourceIndex == 0U;
+                    && receipts > deliveries && frame.payload.hasRangeFrame() && sourceIndex == 0U;
                 ++deliveries;
                 if (throwOnDelivery) throw std::runtime_error("consumer failure");
             },
@@ -113,6 +117,152 @@ int main()
         if (stream.runtimeDiagnostics().delivered != 0 || stream.runtimeDiagnostics().failed != 0) return 10;
     }
     {
+        // Each delivered capture carries its own checked metadata, matching dictionary and
+        // multipart payload. Absent native facts stay omitted; valid zero values are retained.
+        heliotis::HeliotisC4Device metadataDevice(nullptr);
+        std::vector<DeviceFrame> deliveredFrames;
+        std::vector<unsigned int> deliveredSources;
+        heliotis::HeliotisGraphicsFrameStream stream(&metadataDevice,
+            [&](DeviceFrame&& frame, unsigned int sourceIndex) {
+                deliveredSources.push_back(sourceIndex);
+                deliveredFrames.push_back(std::move(frame));
+            });
+        auto source = std::make_shared<TrackedContextSource>();
+        stream.setFrameContextSource(source);
+        if (!stream.start(heliotis::HeliotisC4Device::AcquisitionMode::Continuous)) return 30;
+
+        const auto& dictionary = heliotis::heliotisFrameFieldDictionary();
+        std::string dictionaryError;
+        const auto* frameIdField = dictionary.find("capture.frameId");
+        const auto* timestampField = dictionary.find("capture.timestampTicks");
+        const auto* sequenceField = dictionary.find("heliotis.acquisitionSequence");
+        if (!deviceFrameFieldDictionaryValid(dictionary, &dictionaryError)
+            || dictionary.revision() != heliotis::heliotisFrameFieldDictionaryRevision
+            || dictionary.packageId() != heliotis::heliotisFrameFieldPackageId
+            || !deviceFrameFieldDictionaryPackageMatches(dictionary, "heliotis-c4")
+            || deviceFrameFieldDictionaryPackageMatches(dictionary, "another-package")
+            || !frameIdField || frameIdField->id != deviceFrameFieldCaptureFrameId
+            || frameIdField->type != DeviceFrameFieldType::UInt64 || !frameIdField->unit.empty()
+            || !timestampField || timestampField->id != deviceFrameFieldCaptureTimestampTicks
+            || timestampField->type != DeviceFrameFieldType::UInt64 || timestampField->unit != "tick"
+            || !sequenceField
+            || sequenceField->id != heliotis::heliotisFrameFieldAcquisitionSequence
+            || sequenceField->type != DeviceFrameFieldType::UInt64 || !sequenceField->unit.empty()) {
+            return 31;
+        }
+        const auto verifyMetadata = [](const DeviceFrame& frame, const bool hasFrameId,
+                                       const std::uint64_t frameId, const bool hasTimestamp,
+                                       const std::uint64_t timestamp, const std::uint64_t sequence) {
+            if (frame.frameSeq != sequence
+                || frame.frameFieldDictionary.revision()
+                    != heliotis::heliotisFrameFieldDictionaryRevision
+                || !frame.frameFieldDictionary.same(heliotis::heliotisFrameFieldDictionary())) {
+                return false;
+            }
+            DeviceFrameMetadataReader reader;
+            std::string error;
+            if (!DeviceFrameMetadataReader::open(
+                    frame.metadata, frame.frameFieldDictionary, &reader, &error)) {
+                return false;
+            }
+            std::uint64_t value = 0;
+            if (reader.contains(deviceFrameFieldCaptureFrameId) != hasFrameId) return false;
+            if (hasFrameId && (!reader.readUInt64(deviceFrameFieldCaptureFrameId, &value)
+                    || value != frameId)) return false;
+            if (reader.contains(deviceFrameFieldCaptureTimestampTicks) != hasTimestamp) return false;
+            if (hasTimestamp && (!reader.readUInt64(
+                        deviceFrameFieldCaptureTimestampTicks, &value) || value != timestamp)) {
+                return false;
+            }
+            if (!reader.contains(heliotis::heliotisFrameFieldAcquisitionSequence)
+                || !reader.readUInt64(heliotis::heliotisFrameFieldAcquisitionSequence, &value)
+                || value != sequence) {
+                return false;
+            }
+            return reader.fieldCount() == 1U + (hasFrameId ? 1U : 0U)
+                + (hasTimestamp ? 1U : 0U);
+        };
+
+        heliotis::Frame zeroFacts;
+        zeroFacts.sequence = 17;
+        zeroFacts.frameId = "0";
+        zeroFacts.nativeFrameId = 0U;
+        zeroFacts.timestampNs = 0U;
+        zeroFacts.parts = {
+            {heliotis::FramePartKind::Range, "Range", "Coord3D_ABC32f", 2, 2, 64,
+             std::vector<double>{1.0, 2.0, 3.0, 4.0}},
+            {heliotis::FramePartKind::Intensity, "Intensity", "Mono16", 2, 2, 16,
+             std::vector<std::uint16_t>{10U, 20U, 30U, 40U}},
+        };
+        deviceCallback(heliotis::Frame(zeroFacts));
+        if (deliveredFrames.size() != 1U || deliveredSources != std::vector<unsigned int>{0U}
+            || !verifyMetadata(deliveredFrames.back(), true, 0U, true, 0U, 17U)
+            || deliveredFrames.back().payload.metadata().frameIndex != 17U
+            || deliveredFrames.back().payload.metadata().frameId != "0") {
+            return 32;
+        }
+        const auto* zeroRange = deliveredFrames.back().payload.firstRange();
+        if (!zeroRange || zeroRange->payload.zValues.size() != 4U
+            || zeroRange->payload.zValues.front() != 1.0F
+            || deliveredFrames.back().payload.images().size() != 1U) {
+            return 33;
+        }
+
+        heliotis::Frame absentFacts;
+        absentFacts.sequence = 0;
+        absentFacts.parts = {
+            {heliotis::FramePartKind::Range, "Range", "Coord3D_ABC32f", 1, 1, 64,
+             std::vector<double>{9.0}},
+        };
+        deviceCallback(heliotis::Frame(absentFacts));
+        if (deliveredFrames.size() != 2U || deliveredSources.back() != 0U
+            || !verifyMetadata(deliveredFrames.back(), false, 0U, false, 0U, 0U)
+            || deliveredFrames.back().payload.metadata().frameIndex != 0U
+            || !deliveredFrames.back().payload.metadata().frameId.empty()) {
+            return 34;
+        }
+        const auto* absentRange = deliveredFrames.back().payload.firstRange();
+        if (!absentRange || absentRange->payload.zValues.size() != 1U
+            || absentRange->payload.zValues.front() != 9.0F) {
+            return 35;
+        }
+
+        heliotis::Frame presentFacts;
+        presentFacts.sequence = 18;
+        presentFacts.frameId = "42";
+        presentFacts.nativeFrameId = 42U;
+        presentFacts.timestampNs = 123456789U;
+        presentFacts.parts = {
+            {heliotis::FramePartKind::Range, "Range", "Coord3D_ABC32f", 1, 1, 64,
+             std::vector<double>{5.0}},
+        };
+        deviceCallback(heliotis::Frame(presentFacts));
+        if (deliveredFrames.size() != 3U || deliveredSources.back() != 0U
+            || !verifyMetadata(deliveredFrames.back(), true, 42U, true, 123456789U, 18U)
+            || deliveredFrames.back().payload.metadata().frameIndex != 18U
+            || deliveredFrames.back().payload.metadata().frameId != "42") {
+            return 36;
+        }
+        const auto* presentRange = deliveredFrames.back().payload.firstRange();
+        if (!presentRange || presentRange->payload.zValues.size() != 1U
+            || presentRange->payload.zValues.front() != 5.0F) {
+            return 37;
+        }
+
+        heliotis::Frame textualFacts;
+        textualFacts.sequence = 19;
+        textualFacts.frameId = "23";
+        textualFacts.parts = {
+            {heliotis::FramePartKind::Range, "Range", "Coord3D_ABC32f", 1, 1, 64,
+             std::vector<double>{6.0}},
+        };
+        deviceCallback(heliotis::Frame(textualFacts));
+        if (deliveredFrames.size() != 4U || deliveredSources.back() != 0U
+            || !verifyMetadata(deliveredFrames.back(), true, 23U, false, 0U, 19U)) {
+            return 38;
+        }
+    }
+    {
         // Fitted deviations are published and reported, one record per anomaly; a frame with more
         // anomalies than the fixed record holds still reports every count.
         using Reason = heliotis::HeliotisRangeRejection::Reason;
@@ -121,7 +271,7 @@ int main()
         std::vector<GraphicsFrameError> outcomes;
         int anomalyDeliveries = 0;
         heliotis::HeliotisGraphicsFrameStream stream(&anomalyDevice,
-            [&](GraphicsFrame&&, unsigned int) { ++anomalyDeliveries; }, {},
+            [&](DeviceFrame&&, unsigned int) { ++anomalyDeliveries; }, {},
             [&](const heliotis::HeliotisRangeRejection& evidence) { reported.push_back(evidence); }, {});
         stream.setStorageOutcomeHandler([&](const GraphicsFrameError error) { outcomes.push_back(error); });
         auto source = std::make_shared<TrackedContextSource>();

@@ -30,7 +30,7 @@ class HeliotisGraphicsFrameStream::Impl final
 public:
     Impl(
         HeliotisC4Device* device,
-        GraphicsFrameCallback callback,
+        DeviceFrameCallback callback,
         FrameReceiptCallback receiptCallback,
         RejectedRange rejectedRange,
         RejectedImage rejectedImage);
@@ -94,7 +94,7 @@ public:
 
 private:
     HeliotisC4Device* _device = nullptr;
-    GraphicsFrameCallback _callback;
+    DeviceFrameCallback _callback;
     FrameReceiptCallback _receiptCallback;
     RejectedRange _rejectedRange;
     RejectedImage _rejectedImage;
@@ -109,7 +109,7 @@ private:
 
 HeliotisGraphicsFrameStream::Impl::Impl(
     HeliotisC4Device* device,
-    GraphicsFrameCallback callback,
+    DeviceFrameCallback callback,
     FrameReceiptCallback receiptCallback,
     RejectedRange rejectedRange,
     RejectedImage rejectedImage)
@@ -185,7 +185,7 @@ bool HeliotisGraphicsFrameStream::Impl::start(
                 HeliotisImageRejection imageRejection;
                 GraphicsFrameError error = GraphicsFrameError::None;
                 HeliotisFrameAnomalies anomalies;
-                auto frame = _adapter.convertForRun(sourceFrame, heliotisGraphicsFrameRequest(),
+                auto frame = _adapter.convertDeviceFrameForRun(sourceFrame, heliotisGraphicsFrameRequest(),
                     *run->source, run->cancelled, error, rangeRejection, imageRejection, &anomalies);
                 std::lock_guard<std::recursive_mutex> delivery(run->deliveryMutex);
                 if (run->cancelled.load(std::memory_order_acquire)) return;
@@ -236,14 +236,14 @@ void HeliotisGraphicsFrameStream::Impl::stop()
 
 HeliotisGraphicsFrameStream::HeliotisGraphicsFrameStream(
     HeliotisC4Device* device,
-    GraphicsFrameCallback callback)
+    DeviceFrameCallback callback)
     : HeliotisGraphicsFrameStream(device, std::move(callback), {})
 {
 }
 
 HeliotisGraphicsFrameStream::HeliotisGraphicsFrameStream(
     HeliotisC4Device* device,
-    GraphicsFrameCallback callback,
+    DeviceFrameCallback callback,
     FrameReceiptCallback receiptCallback)
     : HeliotisGraphicsFrameStream(device, std::move(callback), std::move(receiptCallback), {}, {})
 {
@@ -251,7 +251,7 @@ HeliotisGraphicsFrameStream::HeliotisGraphicsFrameStream(
 
 HeliotisGraphicsFrameStream::HeliotisGraphicsFrameStream(
     HeliotisC4Device* device,
-    GraphicsFrameCallback callback,
+    DeviceFrameCallback callback,
     FrameReceiptCallback receiptCallback,
     RejectedRange rejectedRange,
     RejectedImage rejectedImage)

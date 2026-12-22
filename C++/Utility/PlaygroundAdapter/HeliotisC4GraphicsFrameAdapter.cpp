@@ -1,4 +1,5 @@
 #include "HeliotisC4GraphicsFrameAdapter.h"
+#include "HeliotisFrameMetadata.h"
 
 #include "engine/GraphicsFrameContext.h"
 #include "engine/detail/GraphicsWriteLayout.h"
@@ -854,6 +855,26 @@ std::optional<GraphicsFrame> HeliotisC4GraphicsFrameAdapter::convertForRun(
     storageError = GraphicsFrameError::None;
     return convertGraphicsFrame(frame, request, &rangeRejection, &imageRejection,
                                 &source, &cancelled, &storageError, anomalies);
+}
+
+std::optional<DeviceFrame> HeliotisC4GraphicsFrameAdapter::convertDeviceFrameForRun(
+    const Frame& frame, const GraphicsFrameRequest& request,
+    GraphicsFrameContextSource& source, const std::atomic<bool>& cancelled,
+    GraphicsFrameError& storageError, HeliotisRangeRejection& rangeRejection,
+    HeliotisImageRejection& imageRejection, HeliotisFrameAnomalies* anomalies) const
+{
+    auto payload = convertForRun(frame, request, source, cancelled, storageError,
+                                 rangeRejection, imageRejection, anomalies);
+    if (!payload) return std::nullopt;
+    DeviceFrame delivered;
+    delivered.payload = std::move(*payload);
+    delivered.frameSeq = frame.sequence;
+    delivered.frameFieldDictionary = heliotisFrameFieldDictionary();
+    std::string metadataError;
+    if (!buildHeliotisFrameMetadata(frame, &delivered.metadata, &metadataError)) {
+        delivered.metadata = {};
+    }
+    return delivered;
 }
 
 std::optional<GraphicsFrame> HeliotisC4GraphicsFrameAdapter::convertGraphicsFrame(

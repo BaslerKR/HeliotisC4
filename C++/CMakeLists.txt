@@ -97,6 +97,8 @@ if(HELIOTISC4_BUILD_PLAYGROUND_ADAPTER)
     add_library(HeliotisC4PlaygroundAdapter STATIC
         Utility/PlaygroundAdapter/HeliotisC4GraphicsFrameAdapter.h
         Utility/PlaygroundAdapter/HeliotisC4GraphicsFrameAdapter.cpp
+        Utility/PlaygroundAdapter/HeliotisFrameMetadata.h
+        Utility/PlaygroundAdapter/HeliotisFrameMetadata.cpp
         Utility/PlaygroundAdapter/HeliotisGraphicsFrameStream.h
         Utility/PlaygroundAdapter/HeliotisGraphicsFrameStream.cpp
     )

@@ -2,10 +2,11 @@
 
 /**
  * @file HeliotisGraphicsFrameStream.h
- * @brief Owns Heliotis acquisition callbacks and publishes owned GraphicsFrame values.
+ * @brief Owns Heliotis acquisition callbacks and publishes owned DeviceFrame values.
  */
 
 #include "HeliotisC4.h"
+#include "DeviceRuntime/Contract/DeviceFrame.h"
 #include "engine/GraphicsFrameAdapter.h"
 #include "engine/GraphicsImageWriter.h"
 
@@ -21,10 +22,12 @@ class HeliotisC4Device;
 struct HeliotisRangeRejection;
 struct HeliotisImageRejection;
 
-/** Owns Heliotis SDK frame callback conversion and emits only owned GraphicsFrame values. */
+/** Owns Heliotis SDK frame callback conversion and emits owned DeviceFrame values. */
 class HeliotisGraphicsFrameStream final
 {
 public:
+    /** Receives one converted capture with its checked metadata and matching dictionary. */
+    using DeviceFrameCallback = std::function<void(DeviceFrame&&, unsigned int sourceIndex)>;
     /** Receives one acquisition-worker notification before any frame conversion. */
     using FrameReceiptCallback = std::function<void()>;
     /**
@@ -39,16 +42,16 @@ public:
     /** Receives the storage error of every frame the host source did not admit. */
     using StorageOutcome = std::function<void(GraphicsFrameError)>;
 
-    HeliotisGraphicsFrameStream(HeliotisC4Device* device, GraphicsFrameCallback callback);
+    HeliotisGraphicsFrameStream(HeliotisC4Device* device, DeviceFrameCallback callback);
     /** Notifies receipt even when conversion fails; neither callback may destroy the stream. */
     HeliotisGraphicsFrameStream(
         HeliotisC4Device* device,
-        GraphicsFrameCallback callback,
+        DeviceFrameCallback callback,
         FrameReceiptCallback receiptCallback);
     /** Carries neutral assembly evidence to the runtime owner; callbacks may be empty. */
     HeliotisGraphicsFrameStream(
         HeliotisC4Device* device,
-        GraphicsFrameCallback callback,
+        DeviceFrameCallback callback,
         FrameReceiptCallback receiptCallback,
         RejectedRange rejectedRange,
         RejectedImage rejectedImage);

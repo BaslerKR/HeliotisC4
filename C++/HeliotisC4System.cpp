@@ -2894,6 +2894,7 @@ bool HeliotisC4Device::copyFrame(
 
     std::int64_t chunkFrameId = 0;
     if (C4Buf_readInteger(buffer, "ChunkFrameID", &chunkFrameId) == C4HDL_ERR_SUCCESS && chunkFrameId >= 0) {
+        copied.nativeFrameId = static_cast<std::uint64_t>(chunkFrameId);
         copied.frameId = std::to_string(chunkFrameId);
     }
     std::int64_t chunkTimestamp = 0;
