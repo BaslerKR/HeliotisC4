@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Implement `IDeviceParameterQuery/1.0` with exact live-connection, case-sensitive scope and optional exact name filtering, stable bounded pages, lightweight ordered inventory keys/revisions that invalidate on content, selector, order or reconnect changes without a second descriptor inventory, exact-end continuation refusal, and fail-closed `BackendFailure` when the nonzero revision is exhausted without wrapping or reuse.
+- Implement `IDeviceParameterQuery/1.0` with exact live-connection, case-sensitive scope and optional exact name filtering, stable bounded pages, lightweight ordered inventory exact-target keys that invalidate on exact-target, selector, order or reconnect changes (descriptor-only changes advance only the leaf revision) without a second descriptor inventory, exact-end continuation refusal, and fail-closed `BackendFailure` when the nonzero revision is exhausted without wrapping or reuse.
 
 - Publish checked immutable capture metadata and the matching revision-2 package-scoped frame field dictionary on each DeviceFrame: preserve native ChunkFrameID, ChunkTimestamp and the acquisition sequence with the correct multipart capture, omit absent native facts, retain valid zero, and keep existing frameSeq and sourceIndex semantics.
 

@@ -697,33 +697,78 @@ int main(int argc, char** argv)
                                 .error == Error::Conflict,
                         "A continuation offset outside the inventory must be refused.");
                 }
+                // A write between pages changes only that descriptor's revision:
+                // the continuation stays valid and the next page follows.
+                const auto exposureBefore = findParameter(first->parameters, "ExposureTime");
+                require(exposureBefore && parameters,
+                        "The write fixture must expose ExposureTime and parameter control.");
+                std::optional<DeviceParameterResult> written;
+                require(parameters->requestWriteParameter(exposureBefore->target, std::int64_t{5},
+                                exposureBefore->revision,
+                                [&](DeviceParameterResult value) { written = std::move(value); }).error
+                            == Error::None
+                        && waitFor([&] { return written.has_value(); }),
+                    "A write between pages must complete.");
+                require(written->error == Error::None
+                            && written->effect == DeviceParameterEffect::Applied && written->descriptor
+                            && written->descriptor->revision > exposureBefore->revision
+                            && written->descriptor->value == DeviceParameterValue{std::int64_t{5}},
+                    "A write must report only a new descriptor revision.");
+                fake::writes.clear();
+                auto afterWrite = queryPage(pageFilter, continuation, admission);
+                require(admission.error == Error::None && afterWrite
+                            && afterWrite->result.error == Error::None && afterWrite->offset == 128
+                            && afterWrite->parameters.size() == 14
+                            && afterWrite->revision == first->revision && !afterWrite->continuation,
+                    "A continuation must stay valid when a write changed a leaf value.");
+                auto writtenPage = queryPage({queryGeneration, "Device", "ExposureTime"},
+                    std::nullopt, admission);
+                require(admission.error == Error::None && writtenPage
+                            && writtenPage->result.error == Error::None
+                            && writtenPage->revision == first->revision
+                            && writtenPage->parameters.size() == 1
+                            && writtenPage->parameters.front().value
+                                == DeviceParameterValue{std::int64_t{5}}
+                            && writtenPage->parameters.front().revision
+                                == written->descriptor->revision,
+                    "The written leaf must show its new descriptor revision at the same inventory revision.");
+
                 for (auto& candidate : fake::features)
                     if (candidate.displayName == "ReverseX") candidate.valueText = "1";
-                auto changed = queryPage(pageFilter, continuation, admission);
-                require(admission.error == Error::None && changed
-                            && changed->result.error == Error::Conflict
-                            && changed->parameters.empty() && !changed->continuation,
-                    "A continuation must fail when a leaf descriptor changed.");
+                auto continued = queryPage(pageFilter, continuation, admission);
+                require(admission.error == Error::None && continued
+                            && continued->result.error == Error::None && continued->offset == 128
+                            && continued->parameters.size() == 14
+                            && continued->revision == first->revision && !continued->continuation,
+                    "A continuation must stay valid when only a leaf value changed on its own.");
+                if (continued) {
+                    std::string pageError;
+                    require(deviceParameterQueryPageValid(pageFilter, continuation, *continued, &pageError),
+                        "A continuation after a value-only change must satisfy the installed validator.");
+                }
                 auto fresh = queryPage(pageFilter, std::nullopt, admission);
                 require(admission.error == Error::None && fresh && fresh->result.error == Error::None
-                            && fresh->revision != first->revision
+                            && fresh->revision == first->revision
                             && fresh->continuation.has_value(),
-                    "A changed inventory must produce a fresh coherent revision.");
+                    "A descriptor-only change must keep the coherent inventory revision.");
                 if (fresh && fresh->continuation) {
                     for (auto& candidate : fake::features)
                         if (candidate.displayName == "ExposureTime") candidate.valueText = "44";
                     controller.publishParameterSnapshot(fake::features);
                     auto high = queryPage(pageFilter, std::nullopt, admission);
-                    require(admission.error == Error::None && high && high->continuation.has_value(),
-                        "The high-revision fixture must return a continuation page.");
+                    require(admission.error == Error::None && high && high->continuation.has_value()
+                                && high->revision == first->revision,
+                        "The high-revision fixture must return a continuation page at the same inventory revision.");
                     if (high && high->continuation) {
                         for (auto& candidate : fake::features)
                             if (candidate.displayName == "ReverseX") candidate.valueText = "0";
-                        auto staleLeaf = queryPage(pageFilter, high->continuation, admission);
-                        require(admission.error == Error::None && staleLeaf
-                                    && staleLeaf->result.error == Error::Conflict
-                                    && staleLeaf->parameters.empty() && !staleLeaf->continuation,
-                            "A changed leaf below the maximum per-feature revision must invalidate continuation.");
+                        auto continuedLeaf = queryPage(pageFilter, high->continuation, admission);
+                        require(admission.error == Error::None && continuedLeaf
+                                    && continuedLeaf->result.error == Error::None
+                                    && continuedLeaf->revision == high->revision
+                                    && continuedLeaf->offset == 128
+                                    && continuedLeaf->parameters.size() == 14,
+                            "A changed leaf below the maximum per-feature revision must keep the continuation valid.");
                         auto highFresh = queryPage(pageFilter, std::nullopt, admission);
                         require(admission.error == Error::None && highFresh
                                     && highFresh->continuation.has_value(),
@@ -1720,6 +1765,23 @@ int main(int argc, char** argv)
             std::numeric_limits<std::uint64_t>::max() - 1, false);
         for (auto& candidate : fake::features)
             if (candidate.displayName == "WrapParam") candidate.valueText = "2";
+        // A value-only change needs no new inventory revision, so it succeeds at
+        // the boundary revision with only the leaf revision advancing.
+        std::optional<DeviceParameterQueryPage> valueOnlyPage;
+        if (query) {
+            const auto admission = query->requestParameterPage(filter, std::nullopt,
+                [&](DeviceParameterQueryPage page) { valueOnlyPage = std::move(page); });
+            require(admission.error == Error::None && waitFor([&] { return valueOnlyPage.has_value(); })
+                        && valueOnlyPage->result.error == Error::None
+                        && valueOnlyPage->revision == std::numeric_limits<std::uint64_t>::max() - 1
+                        && valueOnlyPage->parameters.size() == 1,
+                "A value-only change at the revision boundary must keep the inventory revision.");
+            const auto wrapParam = findParameter(valueOnlyPage->parameters, "WrapParam");
+            require(wrapParam && wrapParam->value == DeviceParameterValue{std::int64_t{2}},
+                "The boundary page must carry the changed leaf value.");
+        }
+        // Adding a target needs a new inventory revision, which exhausts the counter.
+        fake::features.push_back(feature("WrapParam2", heliotis::FeatureType::Integer, "1"));
         std::optional<DeviceParameterQueryPage> exhaustedPage;
         if (query) {
             const auto admission = query->requestParameterPage(filter, std::nullopt,

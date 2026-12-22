@@ -1892,7 +1892,6 @@ bool HeliotisC4SourceController::observeInventory(const heliotis::HeliotisC4::Fe
             entry.scope = descriptor->target.scope;
             entry.name = descriptor->target.name;
             entry.selectors = descriptor->target.selectors;
-            entry.revision = descriptor->revision;
             entries.push_back(std::move(entry));
             observed.push_back(std::move(*descriptor));
         }

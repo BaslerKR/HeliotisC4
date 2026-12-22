@@ -234,19 +234,17 @@ private:
     struct StageInitToolCall;
     struct LightToolCall;
     struct ParameterWatch;
-    /** Lightweight ordered query inventory identity and observation revision per descriptor. */
+    /** Lightweight ordered query inventory identity per descriptor. */
     struct InventoryEntry {
         std::string connectionId;
         std::string scope;
         std::string name;
         std::vector<DeviceParameterSelector> selectors;
-        std::uint64_t revision = 0;
 
         bool operator==(const InventoryEntry& other) const
         {
             return connectionId == other.connectionId && scope == other.scope
-                && name == other.name && selectors == other.selectors
-                && revision == other.revision;
+                && name == other.name && selectors == other.selectors;
         }
     };
     friend struct HeliotisC4SourceControllerTestAccess;
@@ -391,7 +389,7 @@ private:
     QString _connectionId;
     std::map<std::string, DeviceParameterDescriptor> _observations;
     std::uint64_t _parameterRevision = 0;
-    /** Coherent query inventory keys/revision and connection, guarded by `_stateMutex`. */
+    /** Coherent query inventory exact targets and connection, guarded by `_stateMutex`. */
     std::vector<InventoryEntry> _inventory;
     std::string _inventoryConnection;
     std::uint64_t _inventoryRevision = 0;
