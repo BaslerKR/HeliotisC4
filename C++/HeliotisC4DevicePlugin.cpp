@@ -478,19 +478,35 @@ protected:
         if (single && m_c4->isSoftwareTriggeredAcquisition()) {
             std::string triggerError;
             if (!m_c4->triggerSoftware(&triggerError)) {
-                stop(); // Playground does not call it after a failed start().
-                throw deviceError(triggerError);
+                std::string stopText;
+                try {
+                    stop(); // Playground does not call it after a failed start().
+                } catch (const DeviceError& stopFailure) {
+                    stopText = stopFailure.what();
+                } catch (const std::exception& stopFailure) {
+                    stopText = stopFailure.what();
+                }
+                std::string message = triggerError.empty()
+                    ? std::string("The Heliotis software trigger was refused.")
+                    : triggerError;
+                if (!stopText.empty()) message += " " + stopText;
+                throw deviceError(message);
             }
         }
     }
 
     void stop() override
     {
-        if (m_c4) m_c4->stopAcquisition();
+        std::string endError;
+        const bool stopped = !m_c4 || m_c4->stopAcquisition(&endError);
         if (m_opened) {
             parametersChanged();
             sampleStatus();
             updateActionAvailability();
+        }
+        if (!stopped) {
+            throw DeviceError(endError.empty() ? "Heliotis acquisition did not stop cleanly." : endError,
+                              DeviceErrorKind::Failed);
         }
     }
 
@@ -521,7 +537,21 @@ private:
         if (!m_c4 && !m_counted) return;
         m_closing.store(true);
         if (m_c4) {
-            m_c4->stopAcquisition();
+            std::string endError;
+            bool stopped = true;
+            try {
+                stopped = m_c4->stopAcquisition(&endError);
+            } catch (const std::exception& exception) {
+                log(LogLevel::Warning, std::string("Stopping acquisition during close failed: ")
+                                           + exception.what());
+                stopped = false;
+            } catch (...) {
+                log(LogLevel::Warning, "Stopping acquisition during close failed unexpectedly.");
+                stopped = false;
+            }
+            if (!stopped && !endError.empty()) {
+                log(LogLevel::Warning, "Acquisition did not stop cleanly during close: " + endError);
+            }
             if (m_statusId != 0) {
                 m_c4->deregisterStatusCallback(m_statusId);
                 m_statusId = 0;
