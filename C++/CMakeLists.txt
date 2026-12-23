@@ -284,6 +284,15 @@ if(HELIOTISC4_BUILD_TESTS)
         add_test(NAME heliotis_c4_graphics_stream COMMAND heliotis_c4_graphics_stream_test)
     endif()
 
+    if(HELIOTISC4_BUILD_PLAYGROUND_PLUGIN AND TARGET GraphicsEngine::Contracts)
+        add_executable(heliotis_c4_frame_conversion_test
+            Tests/FrameConversionTest.cpp
+            HeliotisFrameConversion.cpp)
+        target_link_libraries(heliotis_c4_frame_conversion_test
+            PRIVATE HeliotisC4::Core GraphicsEngine::Contracts)
+        add_test(NAME heliotis_c4_frame_conversion COMMAND heliotis_c4_frame_conversion_test)
+    endif()
+
     if(HELIOTISC4_BUILD_PLAYGROUND_PLUGIN)
         # The controller runs against a link-time device fake; no hardware is required.
         add_executable(heliotis_c4_source_control_test
@@ -340,7 +349,7 @@ if(HELIOTISC4_BUILD_TESTS)
 endif()
 
 # Keep contract assertions active in Release validation.
-foreach(module_test IN ITEMS heliotis_c4_sdk_layout_test heliotis_c4_runtime_open_test heliotis_c4_frame_contract_test heliotis_c4_part_fit_test heliotis_c4_acquisition_policy_test heliotis_c4_panel_access_test heliotis_c4_graphics_adapter_test heliotis_c4_graphics_stream_test heliotis_c4_source_control_test heliotis_c4_plugin_session_test)
+foreach(module_test IN ITEMS heliotis_c4_sdk_layout_test heliotis_c4_runtime_open_test heliotis_c4_frame_contract_test heliotis_c4_part_fit_test heliotis_c4_acquisition_policy_test heliotis_c4_panel_access_test heliotis_c4_feature_float_test heliotis_c4_frame_conversion_test heliotis_c4_graphics_adapter_test heliotis_c4_graphics_stream_test heliotis_c4_source_control_test heliotis_c4_plugin_session_test)
     if(TARGET ${module_test})
         target_compile_options(${module_test} PRIVATE
             $<$<CXX_COMPILER_ID:MSVC>:/UNDEBUG>
