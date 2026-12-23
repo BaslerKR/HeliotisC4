@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Port the Playground plugin to Plugin SDK v1: rewrite it against `<Playground/DevicePlugin.h>` with one `playground_add_device_plugin()` call, delete the source controller, plugin session, tool provider, frame metadata and package QML, and draw the panel from the standard status lines and actions (`init`, `stage-init`, `light` switch). Device ids now come from the stable interface/device names, the feature list is fetched once per read batch, `ChunkFrameID`/`ChunkTimestamp` ride in the `GraphicsFrame`, and fitted frame deviations are logged instead of published as structured records. Frame conversion results are unchanged.
+
 - Implement `IDeviceParameterQuery/1.0` with exact live-connection, case-sensitive scope and optional exact name filtering, stable bounded pages, lightweight ordered inventory exact-target keys that invalidate on exact-target, selector, order or reconnect changes (descriptor-only changes advance only the leaf revision) without a second descriptor inventory, exact-end continuation refusal, and fail-closed `BackendFailure` when the nonzero revision is exhausted without wrapping or reuse.
 
 - Publish checked immutable capture metadata and the matching revision-2 package-scoped frame field dictionary on each DeviceFrame: preserve native ChunkFrameID, ChunkTimestamp and the acquisition sequence with the correct multipart capture, omit absent native facts, retain valid zero, and keep existing frameSeq and sourceIndex semantics.
