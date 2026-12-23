@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -26,6 +27,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #if defined(_WIN32)
@@ -114,46 +116,10 @@ void setEnvValue(const char* name, const std::string& value)
     return encoded;
 }
 
-[[nodiscard]] std::optional<std::string> decodeIdPart(const std::string& part)
-{
-    const auto value = [](const char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        return -1;
-    };
-    std::string decoded;
-    for (std::size_t index = 0; index < part.size(); ++index) {
-        if (part[index] != '%') {
-            decoded.push_back(part[index]);
-            continue;
-        }
-        if (index + 2U >= part.size()) return std::nullopt;
-        const int high = value(part[index + 1]);
-        const int low = value(part[index + 2]);
-        if (high < 0 || low < 0) return std::nullopt;
-        decoded.push_back(static_cast<char>((high << 4) | low));
-        index += 2U;
-    }
-    return decoded;
-}
-
 /** Stable device id from the interface and device names; never from search indexes. */
 [[nodiscard]] std::string stableId(const heliotis::DeviceDescriptor& device)
 {
     return encodeIdPart(device.interfaceName) + "|" + encodeIdPart(device.deviceName);
-}
-
-[[nodiscard]] bool parseStableId(const std::string& id, std::string& interfaceName, std::string& deviceName)
-{
-    const std::size_t separator = id.find('|');
-    if (separator == std::string::npos) return false;
-    const auto interfacePart = decodeIdPart(id.substr(0, separator));
-    const auto devicePart = decodeIdPart(id.substr(separator + 1));
-    if (!interfacePart || !devicePart || devicePart->empty()) return false;
-    interfaceName = *interfacePart;
-    deviceName = *devicePart;
-    return true;
 }
 
 [[nodiscard]] DeviceErrorKind kindForError(const std::string& message)
@@ -439,9 +405,8 @@ struct Runtime {
 class HeliotisDevice final : public Device
 {
 public:
-    HeliotisDevice(std::shared_ptr<Runtime> runtime, DeviceInfo hint)
+    explicit HeliotisDevice(std::shared_ptr<Runtime> runtime)
         : m_runtime(std::move(runtime))
-        , m_hint(std::move(hint))
     {
     }
 
@@ -457,7 +422,7 @@ protected:
         } catch (const std::exception& exception) {
             throw deviceError(exception.what());
         }
-        const heliotis::DeviceDescriptor descriptor = resolveDescriptor(*system);
+        const heliotis::DeviceDescriptor descriptor = resolveDescriptor();
         m_c4 = system->createDevice();
         m_statusId = m_c4->registerStatusCallback(
             [this](const heliotis::HeliotisC4Device::Status status, const bool active) {
@@ -501,23 +466,19 @@ protected:
                 "Disconnect and reconnect before re-arming.",
                 DeviceErrorKind::Unavailable);
         }
-        m_stopRequested.store(false);
         const bool single = mode == CaptureMode::Single;
         std::string error;
         const bool started = m_c4->startAcquisition(
             single ? heliotis::AcquisitionMode::SingleFrame : heliotis::AcquisitionMode::Continuous,
             [this](heliotis::Frame&& frame) { onFrame(std::move(frame)); }, &error);
         if (!started) throw deviceError(error);
-        m_capturing.store(true);
         markStatusStale(kStaleWhileCapturing);
         updateActionAvailability();
-        parameterChanged("TriggerSoftware", kParameterScope);
+        parametersChanged();
         if (single && m_c4->isSoftwareTriggeredAcquisition()) {
             std::string triggerError;
             if (!m_c4->triggerSoftware(&triggerError)) {
-                m_stopRequested.store(true);
                 m_c4->stopAcquisition();
-                m_capturing.store(false);
                 throw deviceError(triggerError);
             }
         }
@@ -525,11 +486,9 @@ protected:
 
     void stop() override
     {
-        m_stopRequested.store(true);
         if (m_c4) m_c4->stopAcquisition();
-        m_capturing.store(false);
         if (m_opened) {
-            parameterChanged("TriggerSoftware", kParameterScope);
+            parametersChanged();
             sampleStatus();
             updateActionAvailability();
         }
@@ -547,31 +506,13 @@ protected:
     }
 
 private:
-    [[nodiscard]] heliotis::DeviceDescriptor resolveDescriptor(heliotis::HeliotisC4System& system)
+    [[nodiscard]] heliotis::DeviceDescriptor resolveDescriptor()
     {
-        {
-            std::lock_guard<std::mutex> lock(m_runtime->mutex);
-            const auto found = m_runtime->byId.find(info().id);
-            if (found != m_runtime->byId.end()) return found->second;
-        }
-        std::string interfaceName;
-        std::string deviceName;
-        if (!parseStableId(info().id, interfaceName, deviceName)) {
-            interfaceName = m_hint.details.empty() ? std::string() : m_hint.details.front().second;
-            deviceName = info().name;
-        }
-        std::string error;
-        const auto devices = system.discoverDevices(&error);
-        if (!error.empty()) throw deviceError(error);
-        for (const auto& device : devices) {
-            if (device.interfaceName == interfaceName && device.deviceName == deviceName) {
-                std::lock_guard<std::mutex> lock(m_runtime->mutex);
-                m_runtime->byId[info().id] = device;
-                return device;
-            }
-        }
-        throw DeviceError("The selected Heliotis device is no longer present; "
-                          "refresh the device list before connecting.",
+        std::lock_guard<std::mutex> lock(m_runtime->mutex);
+        const auto found = m_runtime->byId.find(info().id);
+        if (found != m_runtime->byId.end()) return found->second;
+        throw DeviceError("The selected Heliotis device was not found in the last search; "
+                          "search again before connecting.",
                           DeviceErrorKind::NotFound);
     }
 
@@ -579,7 +520,6 @@ private:
     {
         if (!m_c4 && !m_counted) return;
         m_closing.store(true);
-        m_stopRequested.store(true);
         if (m_c4) {
             m_c4->stopAcquisition();
             if (m_statusId != 0) {
@@ -594,13 +534,12 @@ private:
             if (m_runtime->openDevices > 0) --m_runtime->openDevices;
             m_counted = false;
         }
-        m_capturing.store(false);
         m_opened = false;
         m_features.clear();
         m_featureIndex.clear();
+        m_declared.clear();
         m_lastStatus.clear();
         m_closing.store(false);
-        m_stopRequested.store(false);
     }
 
     [[nodiscard]] bool fetchFeatures()
@@ -633,9 +572,12 @@ private:
     [[nodiscard]] ParameterState stateFor(const std::string& name) const
     {
         ParameterState state;
+        const bool capturing = m_capturing.load();
         const heliotis::FeatureDescriptor* feature = featureByName(name);
         if (feature == nullptr) {
-            state.unavailableReason = "Feature is not currently accessible.";
+            state.unavailableReason = capturing && name != "TriggerSoftware"
+                ? "Stop the acquisition first."
+                : "Feature is not currently accessible.";
             return state;
         }
         const bool readableAccess = feature->access == heliotis::FeatureAccess::ReadOnly
@@ -658,6 +600,10 @@ private:
             state.value = parameterValue(feature->type, feature->valueText);
             if (!state.value) state.unavailableReason = "The feature value could not be read.";
         }
+        if (capturing && name != "TriggerSoftware") {
+            state.writable = false;
+            state.unavailableReason = "Stop the acquisition first.";
+        }
         if (feature->type == heliotis::FeatureType::Integer) {
             state.minimum = feature->integerMinimum;
             state.maximum = feature->integerMaximum;
@@ -673,10 +619,13 @@ private:
 
     void declareParameters()
     {
+        m_declared.clear();
         const std::vector<heliotis::FeatureDescriptor> features = m_features;
         for (const auto& feature : features) {
             const auto type = parameterType(feature.type);
             if (!type) continue;
+            m_declared.push_back(
+                {feature.displayName, feature.type, feature.categoryPath, feature.description});
             Parameter parameter;
             parameter.name = feature.displayName;
             parameter.type = *type;
@@ -695,6 +644,37 @@ private:
         }
     }
 
+    [[nodiscard]] bool declaredDiffers() const
+    {
+        std::vector<DeclaredFeature> fresh;
+        for (const auto& feature : m_features) {
+            if (!parameterType(feature.type)) continue;
+            fresh.push_back({feature.displayName, feature.type, feature.categoryPath, feature.description});
+        }
+        return fresh != m_declared;
+    }
+
+    /** Refetches the feature list; redeclares when the declared set changed. */
+    void refreshAfterChange(const char* context)
+    {
+        if (m_capturing.load()) {
+            parametersChanged();
+            return;
+        }
+        if (!fetchFeatures()) {
+            log(LogLevel::Warning,
+                std::string("[Heliotis C4] Feature refresh after ") + context + " failed: " + m_fetchError);
+            parametersChanged();
+            return;
+        }
+        if (declaredDiffers()) {
+            removeParameters(kParameterScope);
+            declareParameters();
+        } else {
+            parametersChanged();
+        }
+    }
+
     void writeParameter(const std::string& name, const ParameterValue& value)
     {
         if (const auto* text = std::get_if<std::string>(&value);
@@ -710,10 +690,7 @@ private:
         }
         std::string error;
         if (!m_c4->writeFeature(name, parameterText(value), &error)) throw deviceError(error);
-        if (!fetchFeatures()) {
-            log(LogLevel::Warning, "[Heliotis C4] Feature read-back failed: " + m_fetchError);
-        }
-        parametersChanged();
+        refreshAfterChange("write");
         sampleStatus();
     }
 
@@ -727,24 +704,29 @@ private:
             ? m_c4->triggerSoftware(&error)
             : m_c4->executeCommand(name, &error);
         if (!applied) throw deviceError(error);
-        if (!fetchFeatures()) {
-            log(LogLevel::Warning, "[Heliotis C4] Feature refresh after command failed: " + m_fetchError);
-        }
-        parametersChanged();
+        refreshAfterChange("command");
         sampleStatus();
     }
 
     void onFrame(heliotis::Frame&& frame)
     {
-        const std::uint64_t sequence = frame.sequence;
         try {
             GraphicsFrameBuilder builder = frameBuilder();
             heliotis::FrameConversion outcome = heliotis::convertFrame(frame, builder);
             if (outcome.anomalies.total() > 0U) {
-                log(LogLevel::Warning,
-                    "[Heliotis C4] Frame " + std::to_string(sequence) + " was fitted with "
-                        + std::to_string(outcome.anomalies.total())
-                        + " deviation(s) and published as delivered.");
+                std::set<heliotis::HeliotisRangeRejection::Reason> seen;
+                const auto warn = [this, &seen](const heliotis::HeliotisRangeRejection::Reason reason) {
+                    if (!seen.insert(reason).second) return;
+                    if (const char* text = heliotis::frameFitWarning(reason)) log(LogLevel::Warning, text);
+                };
+                for (std::size_t index = 0; index < outcome.anomalies.count; ++index) {
+                    warn(outcome.anomalies.entries[index].reason);
+                }
+                for (std::size_t reason = 0; reason < outcome.anomalies.overflowByReason.size(); ++reason) {
+                    if (outcome.anomalies.overflowByReason[reason] != 0U) {
+                        warn(static_cast<heliotis::HeliotisRangeRejection::Reason>(reason));
+                    }
+                }
             }
             if (outcome.frame) {
                 deliver(outcome.frame);
@@ -796,28 +778,24 @@ private:
         updateActionAvailability();
     }
 
-    void requireIdleForAction(const char* what, const char* reconnectReason, const char* busyReason)
+    void requireIdleForAction(const char* reconnectReason, const char* busyReason)
     {
         if (!m_opened || !m_c4) {
             throw DeviceError("Heliotis C4 device is not connected.", DeviceErrorKind::Disconnected);
         }
         if (m_c4->requiresReconnect()) throw DeviceError(reconnectReason, DeviceErrorKind::Unavailable);
         if (m_capturing.load()) throw DeviceError(busyReason, DeviceErrorKind::Busy);
-        static_cast<void>(what);
     }
 
     void runInit(ActionCall& call)
     {
-        requireIdleForAction("Init", "Reconnect after the failed acquisition stop before Init.",
+        requireIdleForAction("Reconnect after the failed acquisition stop before Init.",
                              "Stop the active acquisition before Init.");
         call.progress(0, 0, "Applying the H8 defaults; StageInit can move the stage.");
         std::string error;
         const bool initialized = m_c4->configureH8SurfaceExample(
-            &error, [this, &call] { return call.cancelled() || m_stopRequested.load(); });
-        if (!fetchFeatures()) {
-            log(LogLevel::Warning, "[Heliotis C4] Feature refresh after Init failed: " + m_fetchError);
-        }
-        parametersChanged();
+            &error, [this, &call] { return call.cancelled(); });
+        refreshAfterChange("Init");
         sampleStatus();
         if (!initialized) {
             throw DeviceError(error.empty() ? "H8 initialization failed." : error,
@@ -829,16 +807,15 @@ private:
 
     void runStageInit(ActionCall& call)
     {
-        requireIdleForAction("Stage Init",
-                             "Reconnect after the failed acquisition stop before Stage Init.",
+        requireIdleForAction("Reconnect after the failed acquisition stop before Stage Init.",
                              "Stop the active acquisition before Stage Init.");
         call.progress(0, 0, "Initializing stage; the stage may move.");
         // initializeMotion polls only its own cancellation flag, so forward the
-        // action cancellation (and our stop request) to it from a watcher.
+        // action cancellation to it from a watcher.
         std::atomic<bool> done{false};
         std::thread watcher([this, &call, &done] {
             while (!done.load()) {
-                if (call.cancelled() || m_stopRequested.load()) {
+                if (call.cancelled()) {
                     if (m_c4) m_c4->requestCancelInitialization();
                     break;
                 }
@@ -856,11 +833,7 @@ private:
         }
         done.store(true);
         watcher.join();
-        if (!fetchFeatures()) {
-            log(LogLevel::Warning,
-                "[Heliotis C4] Feature refresh after Stage Init failed: " + m_fetchError);
-        }
-        parametersChanged();
+        refreshAfterChange("Stage Init");
         sampleStatus();
         if (!initialized) {
             throw DeviceError(error.empty() ? "Stage Init failed." : error,
@@ -871,14 +844,14 @@ private:
 
     void runLight(ActionCall& call)
     {
-        requireIdleForAction("Light", "Reconnect after the failed acquisition stop before using the light.",
+        requireIdleForAction("Reconnect after the failed acquisition stop before using the light.",
                              "Stop the active acquisition before using the light.");
         const ParameterValue* argument = call.argument("on");
         if (argument == nullptr || !std::holds_alternative<bool>(*argument)) {
             throw DeviceError("The desired light state must be a boolean.",
                               DeviceErrorKind::InvalidValue);
         }
-        if (call.cancelled() || m_stopRequested.load()) {
+        if (call.cancelled()) {
             throw DeviceError("The light action was cancelled.", DeviceErrorKind::Cancelled);
         }
         const bool desired = std::get<bool>(*argument);
@@ -889,7 +862,7 @@ private:
         const bool written =
             m_c4->setPanelLightOutput(desired, &actual, &actualKnown, &error, &selectorRestored);
         publishLightState(written && selectorRestored && actualKnown, actual);
-        parametersChanged();
+        refreshAfterChange("light action");
         if (!written) {
             throw deviceError(error.empty() ? "The light output could not be confirmed." : error);
         }
@@ -1050,28 +1023,35 @@ private:
         runLater(
             [this] {
                 if (m_closing.load() || !m_opened) return;
-                if (m_capturing.load()) {
-                    markStatusStale(kStaleWhileCapturing);
-                    updateActionAvailability();
-                } else {
-                    sampleStatus();
-                }
+                if (!m_capturing.load()) sampleStatus();
                 scheduleStatusTick();
             },
             std::chrono::seconds(1));
     }
 
+    struct DeclaredFeature {
+        std::string name;
+        heliotis::FeatureType type = heliotis::FeatureType::Unknown;
+        std::string categoryPath;
+        std::string description;
+
+        bool operator==(const DeclaredFeature& other) const
+        {
+            return name == other.name && type == other.type && categoryPath == other.categoryPath
+                && description == other.description;
+        }
+    };
+
     std::shared_ptr<Runtime> m_runtime;
-    DeviceInfo m_hint;
     std::unique_ptr<heliotis::HeliotisC4Device> m_c4;
     heliotis::HeliotisC4Device::CallbackId m_statusId = 0;
     std::vector<heliotis::FeatureDescriptor> m_features;
     std::unordered_map<std::string, std::size_t> m_featureIndex;
+    std::vector<DeclaredFeature> m_declared;
     std::string m_fetchError;
     std::map<std::string, DeviceStatus> m_lastStatus;
     std::atomic<bool> m_capturing{false};
     std::atomic<bool> m_closing{false};
-    std::atomic<bool> m_stopRequested{false};
     bool m_opened = false;
     bool m_counted = false;
 };
@@ -1113,9 +1093,15 @@ protected:
         std::vector<DeviceInfo> infos;
         infos.reserve(devices.size());
         m_runtime->byId.clear();
+        std::set<std::string> seenIds;
         for (const auto& device : devices) {
             DeviceInfo info;
             info.id = stableId(device);
+            if (!seenIds.insert(info.id).second) {
+                searchProblem("[Heliotis C4] Search returned the device '" + device.deviceName
+                              + "' twice; the duplicate was omitted.");
+                continue;
+            }
             info.name = device.deviceName;
             info.details = {{"Interface", device.interfaceName}, {"Device", device.deviceName}};
             m_runtime->byId[info.id] = device;
@@ -1125,9 +1111,9 @@ protected:
         return infos;
     }
 
-    std::unique_ptr<Device> createDevice(const DeviceInfo& info) override
+    std::unique_ptr<Device> createDevice(const DeviceInfo&) override
     {
-        return std::make_unique<HeliotisDevice>(m_runtime, info);
+        return std::make_unique<HeliotisDevice>(m_runtime);
     }
 
 private:
