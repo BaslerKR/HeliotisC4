@@ -478,7 +478,7 @@ protected:
         if (single && m_c4->isSoftwareTriggeredAcquisition()) {
             std::string triggerError;
             if (!m_c4->triggerSoftware(&triggerError)) {
-                m_c4->stopAcquisition();
+                stop(); // Playground does not call it after a failed start().
                 throw deviceError(triggerError);
             }
         }
