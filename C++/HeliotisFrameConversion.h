@@ -29,4 +29,7 @@ struct FrameConversion {
  */
 [[nodiscard]] FrameConversion convertFrame(const Frame& frame, GraphicsFrameBuilder& builder);
 
+/** Constant log text for one fitted deviation reason; null for Reason::None. */
+[[nodiscard]] const char* frameFitWarning(HeliotisRangeRejection::Reason reason) noexcept;
+
 } // namespace heliotis

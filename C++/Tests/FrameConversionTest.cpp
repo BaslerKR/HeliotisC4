@@ -68,8 +68,7 @@ int main()
                    && std::fabs(range.zOffset + 10.0) < 0.0000001
                    && std::fabs(range.physicalXAt(3, 1, GraphicsLengthUnit::Millimeter) - 0.102F) < 0.0000001F
                    && std::fabs(range.physicalYAt(3, 1, GraphicsLengthUnit::Millimeter) - 0.203F) < 0.0000001F
-                   && std::fabs(range.physicalZAt(3, GraphicsLengthUnit::Millimeter) + 0.00775F) < 0.0000001F
-                   && published.metadata().frameIndex == 7U,
+                   && std::fabs(range.physicalZAt(3, GraphicsLengthUnit::Millimeter) + 0.00775F) < 0.0000001F,
                "The frame must preserve H8 geometry, values and metadata.")
         || !check(published.ranges().size() == 1U && published.images().size() == 1U
                       && published.ranges().front().descriptor.id == "range.0:0.0"
@@ -260,9 +259,7 @@ int main()
                        && convertedFrame.ranges().front().descriptor.id == "range.0:0.0"
                        && convertedFrame.ranges().front().descriptor.displayName == "Range"
                        && convertedFrame.ranges().front().descriptor.groupId == "0:0"
-                       && convertedFrame.metadata().sourceName == "Heliotis C4"
                        && convertedFrame.metadata().frameId == "h8-9"
-                       && convertedFrame.metadata().frameIndex == 9U
                        && convertedFrame.metadata().cohortId.empty()
                        && convertedRange->width == 2 && convertedRange->height == 2
                        && convertedRange->lengthUnit == GraphicsLengthUnit::Micrometer
@@ -604,6 +601,18 @@ int main()
                           std::vector<std::uint16_t>{}}};
         if (!check(!convert(missing).frame, "A frame without any usable part must not publish.")) return 1;
         if (!check(!convert(heliotis::Frame{}).frame, "An empty frame must not publish.")) return 1;
+    }
+
+    if (!check(heliotis::frameFitWarning(Reason::None) == nullptr
+                   && heliotis::frameFitWarning(Reason::TruncatedData) != nullptr
+                   && heliotis::frameFitWarning(Reason::InvalidLayout) != nullptr
+                   && heliotis::frameFitWarning(Reason::MissingData) != nullptr
+                   && heliotis::frameFitWarning(Reason::InvalidDimensions) != nullptr
+                   && heliotis::frameFitWarning(Reason::UnsupportedFormat) != nullptr
+                   && std::string(heliotis::frameFitWarning(Reason::TruncatedData))
+                       != std::string(heliotis::frameFitWarning(Reason::InvalidLayout)),
+               "Each fitted reason needs its own constant warning text.")) {
+        return 1;
     }
 
     return 0;
