@@ -728,10 +728,10 @@ private:
                     }
                 }
             }
-            if (outcome.frame) {
-                deliver(outcome.frame);
-            } else {
+            if (!outcome.frame && outcome.frame.error() == GraphicsFrameError::InvalidInput) {
                 frameFailed("Heliotis C4 could not publish a frame without a usable part.");
+            } else {
+                deliver(outcome.frame); // Also without memory: that is a dropped frame, not a failed one.
             }
         } catch (const std::exception& exception) {
             frameFailed(std::string("Heliotis C4 frame conversion failed: ") + exception.what());
