@@ -196,8 +196,10 @@ if(HELIOTISC4_BUILD_PLAYGROUND_PLUGIN)
     playground_add_device_plugin(HeliotisC4Plugin
         ID heliotis-c4
         NAME "Heliotis C4"
+        SUBTITLE "C4Utility"
         VERSION 0.4.0
         DESCRIPTION "Configure heliInspect H8 devices and acquire multipart measurement data through C4Utility."
+        ENVIRONMENT PLAYGROUND_HELIOTISC4_RUNTIME_ROOT=runtime
         SOURCES
             HeliotisC4DevicePlugin.cpp
             HeliotisFrameConversion.cpp

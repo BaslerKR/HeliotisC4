@@ -36,8 +36,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#else
-#include <dlfcn.h>
 #endif
 
 namespace {
@@ -98,31 +96,6 @@ void setEnvValue(const char* name, const std::string& value)
 {
     return !root.empty()
         && heliotis::internal::C4UtilitySdkRuntime::fromRoot(fs::path(root)).isRuntimeComplete();
-}
-
-[[nodiscard]] fs::path pluginDirectory()
-{
-#if defined(_WIN32)
-    HMODULE module = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                               | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(&pluginDirectory), &module)
-        && module != nullptr) {
-        std::wstring buffer(32768U, L'\0');
-        const DWORD length = GetModuleFileNameW(module, buffer.data(), static_cast<DWORD>(buffer.size()));
-        if (length != 0U && length < buffer.size()) {
-            buffer.resize(length);
-            return fs::path(buffer).parent_path();
-        }
-    }
-#elif defined(__linux__)
-    Dl_info info{};
-    if (dladdr(reinterpret_cast<const void*>(&pluginDirectory), &info) != 0 && info.dli_fname != nullptr) {
-        return fs::path(info.dli_fname).parent_path();
-    }
-#endif
-    std::error_code error;
-    return fs::current_path(error).parent_path();
 }
 
 [[nodiscard]] std::string encodeIdPart(const std::string& part)
@@ -399,14 +372,11 @@ struct Runtime {
             return {fs::path(explicitRoot), "explicit-override"};
         }
 
-        const fs::path packageByEnv = fs::path(trimmed(envValue("PLAYGROUND_HELIOTISC4_RUNTIME_ROOT")));
-        const fs::path packageByLocation = pluginDirectory() / "runtime";
-        const std::vector<fs::path> fallbacks{packageByEnv, packageByLocation};
-        const auto isFallback = [&fallbacks](const fs::path& candidate) {
-            return std::any_of(fallbacks.begin(), fallbacks.end(),
-                               [&candidate](const fs::path& fallback) {
-                                   return !fallback.empty() && samePath(candidate, fallback);
-                               });
+        // Playground sets this from the package ENVIRONMENT before the plugin loads.
+        const fs::path packageFallback =
+            fs::path(trimmed(envValue("PLAYGROUND_HELIOTISC4_RUNTIME_ROOT")));
+        const auto isFallback = [&packageFallback](const fs::path& candidate) {
+            return !packageFallback.empty() && samePath(candidate, packageFallback);
         };
 
         const std::string vendorRoot = trimmed(envValue("C4UTILITY_ROOT"));
@@ -440,21 +410,18 @@ struct Runtime {
         const std::string configured = HELIOTISC4_SDK_ROOT;
         if (isCompleteRuntime(configured)) return {fs::path(configured), "configured-sdk"};
 
-        for (const fs::path& fallback : fallbacks) {
-            if (!fallback.empty() && isCompleteRuntime(fallback.u8string())) {
-                log(LogLevel::Warning,
-                    "[Heliotis C4] No complete installed C4Utility runtime is available; "
-                    "using the package fallback: "
-                        + fallback.u8string());
-                return {normalizedAbsolute(fallback), "package-fallback"};
-            }
+        if (!packageFallback.empty() && isCompleteRuntime(packageFallback.u8string())) {
+            log(LogLevel::Warning,
+                "[Heliotis C4] No complete installed C4Utility runtime is available; "
+                "using the package fallback: "
+                    + packageFallback.u8string());
+            return {normalizedAbsolute(packageFallback), "package-fallback"};
         }
 
         throw std::runtime_error(
             "No complete C4Utility runtime is available. HELIOTISC4_C4UTILITY_ROOT='" + explicitRoot
             + "', C4UTILITY_ROOT='" + vendorRoot + "', configured SDK='" + configured
-            + "', package fallback='"
-            + (packageByEnv.empty() ? packageByLocation.u8string() : packageByEnv.u8string()) + "'.");
+            + "', package fallback='" + packageFallback.u8string() + "'.");
     }
 };
 
