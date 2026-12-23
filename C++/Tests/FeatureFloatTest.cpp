@@ -15,7 +15,7 @@ int main()
         if (std::setlocale(LC_NUMERIC, locale)) break;
     }
     if (formatFeatureFloat(0.5) != "0.5" || parseFeatureFloat("0.5") != 0.5
-        || parseFeatureFloat("+1.25e-1") != 0.125 || parseFeatureFloat("-0.5") != -0.5) {
+        || parseFeatureFloat(" \t\n\r\f\v+1.25e-1") != 0.125 || parseFeatureFloat("-0.5") != -0.5) {
         std::cerr << "Heliotis decimal feature values must not follow LC_NUMERIC.\n";
         return 1;
     }
@@ -27,7 +27,15 @@ int main()
             return 1;
         }
     }
-    for (const std::string_view invalid : {"", "+", "+-1", "0,5", "0.5x", "nan", "inf", "1e999"}) {
+    for (const double unavailable : {std::numeric_limits<double>::quiet_NaN(),
+                                      std::numeric_limits<double>::infinity(),
+                                      -std::numeric_limits<double>::infinity()}) {
+        if (formatFeatureFloat(unavailable) != "<unavailable>") {
+            std::cerr << "A nonfinite feature observation must be unavailable.\n";
+            return 1;
+        }
+    }
+    for (const std::string_view invalid : {"", "+", "+-1", "0,5", "0.5x", "0.5 ", "+ 0.5", "\t", "nan", "inf", "1e999"}) {
         if (parseFeatureFloat(invalid)) {
             std::cerr << "Malformed or nonfinite feature value accepted: " << invalid << '\n';
             return 1;

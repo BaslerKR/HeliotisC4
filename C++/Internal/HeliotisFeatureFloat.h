@@ -12,7 +12,12 @@ namespace heliotis::internal {
 
 inline std::optional<double> parseFeatureFloat(std::string_view text)
 {
-    if (!text.empty() && text.front() == '+') {
+    // Preserve strtod's leading ASCII whitespace without consulting LC_NUMERIC.
+    constexpr std::string_view asciiWhitespace = " \t\n\r\f\v";
+    const auto first = text.find_first_not_of(asciiWhitespace);
+    if (first == std::string_view::npos) return std::nullopt;
+    text.remove_prefix(first);
+    if (text.front() == '+') {
         text.remove_prefix(1);
         if (!text.empty() && text.front() == '-') return std::nullopt;
     }
@@ -26,6 +31,7 @@ inline std::optional<double> parseFeatureFloat(std::string_view text)
 
 inline std::string formatFeatureFloat(double value)
 {
+    if (!std::isfinite(value)) return "<unavailable>";
     std::array<char, 64> buffer{};
     const auto encoded = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
     if (encoded.ec != std::errc{}) throw std::runtime_error("Float encoding failed.");
