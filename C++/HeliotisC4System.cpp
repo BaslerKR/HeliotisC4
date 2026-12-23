@@ -1310,6 +1310,7 @@ bool HeliotisC4Device::open(const DeviceDescriptor& descriptor, std::string* err
         _panelMetadataLoaded = false;
         _requiresReconnect = false;
         _lastAcquisitionError.clear();
+        _acquisitionEndError.clear();
     }
     logInfo("Opened device identity: " + deviceIdentitySummary(deviceHandle) + ".");
     logInfo("Device open preserved the existing configuration; no capture profile, user set, motion command, or trigger value was applied. Initial snapshot: "
@@ -1382,6 +1383,7 @@ void HeliotisC4Device::close()
         _requiresReconnect = false;
         _activeAcquisitionId = 0;
         _lastAcquisitionError.clear();
+        _acquisitionEndError.clear();
     }
     const auto releaseStarted = std::chrono::steady_clock::now();
     C4HDL_ERROR recoveryStopResult = C4HDL_ERR_SUCCESS;
@@ -2614,6 +2616,7 @@ bool HeliotisC4Device::startAcquisition(
         _acquisitionWorkerInstalling = true;
         _activeAcquisitionId = 0;
         _lastAcquisitionError.clear();
+        _acquisitionEndError.clear();
     }
 
     {
@@ -2738,8 +2741,17 @@ void HeliotisC4Device::requestStopAcquisition() noexcept
     _triggerCondition.notify_all();
 }
 
-void HeliotisC4Device::stopAcquisition()
+bool HeliotisC4Device::stopAcquisition(std::string* errorMessage)
 {
+    const auto endResult = [this, errorMessage] {
+        std::string text;
+        {
+            std::lock_guard<std::mutex> lock(_stateMutex);
+            text = _acquisitionEndError;
+        }
+        if (errorMessage != nullptr) *errorMessage = text;
+        return text.empty();
+    };
     bool callbackThread = false;
     {
         std::lock_guard<std::mutex> stateLock(_stateMutex);
@@ -2750,7 +2762,8 @@ void HeliotisC4Device::stopAcquisition()
     if (callbackThread) {
         requestStopAcquisition();
         logInfo("Synchronous stop was converted to a non-blocking request inside an acquisition callback.");
-        return;
+        if (errorMessage != nullptr) errorMessage->clear();
+        return true;
     }
 
     // Only one teardown owner may move/join the worker and publish the final
@@ -2761,20 +2774,24 @@ void HeliotisC4Device::stopAcquisition()
 
     std::thread worker;
     bool workerStopSignalRequired = false;
+    bool nothingRunning = false;
     {
         std::unique_lock<std::mutex> lock(_stateMutex);
         _acquisitionWorkerCondition.wait(lock, [this] {
             return !_acquisitionWorkerInstalling;
         });
-        if (!_acquisitionThread.joinable() && !_acquiring) return;
-        // requestStopAcquisition() may have run before the installing thread
-        // was published. Reassert the stop flag after installation so moving
-        // and joining a newly visible worker can never leave it waiting for a
-        // trigger indefinitely.
-        _stopAcquisitionRequested.store(true);
-        workerStopSignalRequired = true;
-        worker = std::move(_acquisitionThread);
+        nothingRunning = !_acquisitionThread.joinable() && !_acquiring;
+        if (!nothingRunning) {
+            // requestStopAcquisition() may have run before the installing thread
+            // was published. Reassert the stop flag after installation so moving
+            // and joining a newly visible worker can never leave it waiting for a
+            // trigger indefinitely.
+            _stopAcquisitionRequested.store(true);
+            workerStopSignalRequired = true;
+            worker = std::move(_acquisitionThread);
+        }
     }
+    if (nothingRunning) return endResult();
     if (workerStopSignalRequired) {
         {
             std::lock_guard<std::mutex> triggerLock(_triggerMutex);
@@ -2786,7 +2803,8 @@ void HeliotisC4Device::stopAcquisition()
     if (worker.joinable() && worker.get_id() == std::this_thread::get_id()) {
         std::lock_guard<std::mutex> lock(_stateMutex);
         _acquisitionThread = std::move(worker);
-        return;
+        if (errorMessage != nullptr) errorMessage->clear();
+        return true;
     }
     if (worker.joinable()) {
         logInfo("Waiting for the acquisition worker to complete synchronous teardown.");
@@ -2794,6 +2812,7 @@ void HeliotisC4Device::stopAcquisition()
     }
 
     finishAcquisition();
+    return endResult();
 }
 
 bool HeliotisC4Device::isAcquiring() const
@@ -3665,12 +3684,14 @@ void HeliotisC4Device::acquisitionLoop(
                 : (acquisitionModeRestoreError.empty() ? "true" : "false"))
             + ", state=" + stateAfterStop + "].");
     } else {
+        const std::string endError = "Acquisition stop failed [arm=" + std::to_string(acquisitionId)
+            + "]: " + sdkStopError + ". Disconnect and reconnect before re-arming.";
         {
             std::lock_guard<std::mutex> lock(_stateMutex);
             _requiresReconnect = true;
+            _acquisitionEndError = endError;
         }
-        setAcquisitionError("Acquisition stop failed [arm=" + std::to_string(acquisitionId)
-            + "]: " + sdkStopError + ". Disconnect and reconnect before re-arming.");
+        setAcquisitionError(endError);
         logWarning("Acquisition worker C4Dev_stopAcquisition failed [arm="
             + std::to_string(acquisitionId)
             + ", threadId=" + workerThreadId
@@ -3687,10 +3708,14 @@ void HeliotisC4Device::acquisitionLoop(
             if (!restorationError.empty()) restorationError += "; ";
             restorationError += "AcquisitionMode restore failed: " + acquisitionModeRestoreError;
         }
+        const std::string endError = "Acquisition restoration failed [arm="
+            + std::to_string(acquisitionId) + "]: " + restorationError;
+        {
+            std::lock_guard<std::mutex> lock(_stateMutex);
+            _acquisitionEndError = endError;
+        }
         const std::string existingError = lastAcquisitionError();
-        setAcquisitionError((existingError.empty() ? std::string() : existingError + "; ")
-            + "Acquisition restoration failed [arm=" + std::to_string(acquisitionId)
-            + "]: " + restorationError);
+        setAcquisitionError((existingError.empty() ? std::string() : existingError + "; ") + endError);
     }
     logInfo("Acquisition worker finished [arm=" + std::to_string(acquisitionId)
         + ", threadId=" + workerThreadId

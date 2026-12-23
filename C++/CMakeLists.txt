@@ -260,6 +260,35 @@ if(HELIOTISC4_BUILD_TESTS)
                 "${HELIOTISC4_C4UTILITY_ROOT}"
         )
         unset(_heliotisc4_runtime_open_env)
+
+        # Regression test for end-of-acquisition errors against a fake C4HdlC:
+        # the core sources are compiled into the test and SWIG (the vendor
+        # header's own switch) turns its declarations into plain symbols.
+        if(WIN32)
+            set(_heliotisc4_fake_include "${HELIOTISC4_C4UTILITY_ROOT}/c4hdl/win64-x64/c/include")
+        else()
+            set(_heliotisc4_fake_include "${HELIOTISC4_C4UTILITY_ROOT}/c4hdl/linux64-x64/c/include")
+        endif()
+        find_package(Threads REQUIRED)
+        add_executable(heliotis_c4_acquisition_end_error_test
+            Tests/AcquisitionEndErrorTest.cpp
+            HeliotisC4.cpp
+            HeliotisC4System.cpp
+            Internal/HeliotisAcquisitionPolicy.cpp
+            Internal/C4UtilitySdkRuntime.cpp
+        )
+        target_include_directories(heliotis_c4_acquisition_end_error_test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}"
+            "${_heliotisc4_fake_include}"
+        )
+        target_compile_features(heliotis_c4_acquisition_end_error_test PRIVATE cxx_std_17)
+        target_compile_definitions(heliotis_c4_acquisition_end_error_test PRIVATE
+            SWIG
+            HELIOTISC4_HAS_SDK
+        )
+        target_link_libraries(heliotis_c4_acquisition_end_error_test PRIVATE Threads::Threads)
+        add_test(NAME heliotis_c4_acquisition_end_error COMMAND heliotis_c4_acquisition_end_error_test)
+        unset(_heliotisc4_fake_include)
     endif()
 
     add_executable(heliotis_c4_frame_contract_test
@@ -319,7 +348,7 @@ if(HELIOTISC4_BUILD_TESTS)
 endif()
 
 # Keep contract assertions active in Release validation.
-foreach(module_test IN ITEMS heliotis_c4_sdk_layout_test heliotis_c4_runtime_open_test heliotis_c4_frame_contract_test heliotis_c4_part_fit_test heliotis_c4_acquisition_policy_test heliotis_c4_panel_access_test heliotis_c4_feature_float_test heliotis_c4_frame_conversion_test)
+foreach(module_test IN ITEMS heliotis_c4_sdk_layout_test heliotis_c4_runtime_open_test heliotis_c4_acquisition_end_error_test heliotis_c4_frame_contract_test heliotis_c4_part_fit_test heliotis_c4_acquisition_policy_test heliotis_c4_panel_access_test heliotis_c4_feature_float_test heliotis_c4_frame_conversion_test)
     if(TARGET ${module_test})
         target_compile_options(${module_test} PRIVATE
             $<$<CXX_COMPILER_ID:MSVC>:/UNDEBUG>

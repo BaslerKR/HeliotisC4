@@ -197,10 +197,16 @@ public:
     /**
      * Stops acquisition and joins its worker for teardown callers.
      *
+     * @param errorMessage Receives the end-of-acquisition error when false is returned.
+     * @return False when the SDK stop or a selector/mode restore of the last
+     *         acquisition failed; the text is kept (also when the worker had
+     *         already ended by itself) until the next start, open or close
+     *         clears it. A normal stop and a cancelled wait return true.
      * @note A call made from an acquisition callback cannot join its own
-     *       worker and is converted to a non-blocking stop request.
+     *       worker and is converted to a non-blocking stop request; it
+     *       returns true because the end result is not known yet.
      */
-    void stopAcquisition();
+    bool stopAcquisition(std::string* errorMessage = nullptr);
     [[nodiscard]] bool isAcquiring() const;
     [[nodiscard]] bool isSoftwareTriggeredAcquisition() const;
     /**
@@ -323,6 +329,8 @@ private:
     bool _closing = false;
     bool _requiresReconnect = false;
     std::string _lastAcquisitionError;
+    /** Error of ending the last acquisition (SDK stop or a restore); kept apart from the capture error. */
+    std::string _acquisitionEndError;
     std::uint64_t _activeAcquisitionId = 0;
     std::uint64_t _nextAcquisitionId = 1;
     std::uint64_t _nextFrameSequence = 1;
