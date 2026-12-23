@@ -687,12 +687,13 @@ struct PlannedRange
     planned.rangePart = &rangePart;
 
     RangeFrame& range = planned.fields;
+    const bool hasCalibratedZ = !rawPartPreview && frame.scan3dGeometry.has_value();
     range.width = width;
     range.height = height;
     range.rangeField = fieldDescriptor(
         rangePart,
         rawPartPreview ? "Raw Part" : "Range",
-        rawPartPreview ? MeasurementValueDomain::Native : MeasurementValueDomain::Calibrated);
+        hasCalibratedZ ? MeasurementValueDomain::Calibrated : MeasurementValueDomain::Native);
     range.rangeBits = graphicsBitDepth(rangePart);
     range.zScale = 1.0;
     range.zOffset = 0.0;
@@ -700,7 +701,7 @@ struct PlannedRange
     range.yScale = std::numeric_limits<double>::quiet_NaN();
     range.xOffset = std::numeric_limits<double>::quiet_NaN();
     range.yOffset = std::numeric_limits<double>::quiet_NaN();
-    if (!rawPartPreview && frame.scan3dGeometry)
+    if (hasCalibratedZ)
     {
         // hasUsableScan3dGeometry() admitted the unit and finite Z/XY values.
         const Scan3dGeometry& geometry = *frame.scan3dGeometry;
