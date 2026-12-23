@@ -139,3 +139,6 @@ Logs correlate one arm cycle by ID and include the SDK lifecycle worker thread I
 Automated gates cover SDK layout, runtime open, frame invariants, optional Qt behavior, and optional adapter contracts. They do not establish device acceptance.
 
 Physical validation must first capture an open-only snapshot and prove whether the selected device preset already supplies Range and `ChunkPartType`. It must then cover discovery identity changes, safe open/close without connection-time motion, explicit Init profile writes and final readback with clearance, writable feature changes, all-Off free-run repeated Single and Live stop/restart, canonical Software/Stage Single and Live triggering after Init, external-trigger waits, Single cancellation without a trigger, enabled AcquisitionStart preservation and device-trigger behavior, RecordingStart gate diagnostics, `RectifiedC` and `CalibratedC` chunk values, acquisition-mode restoration, retained frame lifetime, installed and fallback runtime provenance, delayed runtime dependencies, and sustained throughput.
+
+The adapter and C4Utility feature boundary use locale-independent decimal text for
+floating-point values. The conversion preserves finite SDK doubles on a round trip.

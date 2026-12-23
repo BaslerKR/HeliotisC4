@@ -5,6 +5,7 @@
 #include "Utility/PlaygroundAdapter/HeliotisC4GraphicsFrameAdapter.h"
 #include "Utility/PlaygroundAdapter/HeliotisFrameMetadata.h"
 #include "DeviceRuntime/Contract/DeviceFrame.h"
+#include "Internal/HeliotisFeatureFloat.h"
 
 #include <QByteArray>
 #include <QDateTime>
@@ -18,9 +19,7 @@
 #include <QUuid>
 #include <QtConcurrentRun>
 
-#include <array>
 #include <cerrno>
-#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -632,13 +631,8 @@ std::optional<DeviceParameterValue> parameterValue(const ParameterKind kind, con
         return DeviceParameterValue{static_cast<std::int64_t>(value)};
     }
     case ParameterKind::Float: {
-        char* end = nullptr;
-        errno = 0;
-        const double value = std::strtod(text.c_str(), &end);
-        if (text.empty() || errno == ERANGE || end == text.c_str() || *end != '\0' || !std::isfinite(value)) {
-            return std::nullopt;
-        }
-        return DeviceParameterValue{value};
+        const auto value = heliotis::internal::parseFeatureFloat(text);
+        return value ? std::optional<DeviceParameterValue>{DeviceParameterValue{*value}} : std::nullopt;
     }
     case ParameterKind::Boolean:
         if (text == "1" || text == "true") return DeviceParameterValue{true};
@@ -658,10 +652,7 @@ std::string parameterText(const DeviceParameterValue& value)
     if (const auto* integer = std::get_if<std::int64_t>(&value)) return std::to_string(*integer);
     if (const auto* flag = std::get_if<bool>(&value)) return *flag ? "1" : "0";
     if (const auto* number = std::get_if<double>(&value)) {
-        std::array<char, 64> buffer{};
-        const auto converted = std::to_chars(buffer.data(), buffer.data() + buffer.size(), *number);
-        if (converted.ec != std::errc{}) throw std::runtime_error("Float encoding failed.");
-        return std::string(buffer.data(), converted.ptr);
+        return heliotis::internal::formatFeatureFloat(*number);
     }
     return std::get<std::string>(value);
 }

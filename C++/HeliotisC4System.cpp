@@ -2,6 +2,7 @@
 #include "Internal/HeliotisAcquisitionPolicy.h"
 #include "Internal/HeliotisPanelAccess.h"
 #include "Internal/HeliotisPartFit.h"
+#include "Internal/HeliotisFeatureFloat.h"
 #include "Internal/C4UtilitySdkRuntime.h"
 
 #include <algorithm>
@@ -11,7 +12,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
-#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <mutex>
@@ -1049,9 +1049,7 @@ std::string readFeatureValue(const C4_FEATUREINFO feature, const FeatureType typ
     if (type == FeatureType::Float) {
         double value = 0.0;
         if (C4Ftr_readFloat(feature, &value) != C4HDL_ERR_SUCCESS) return "<unavailable>";
-        std::ostringstream stream;
-        stream << std::setprecision(12) << value;
-        return stream.str();
+        return internal::formatFeatureFloat(value);
     }
     std::string error;
     const std::string value = readSdkString(
@@ -2282,14 +2280,12 @@ bool HeliotisC4Device::writeFeature(
         break;
     }
     case FeatureType::Float: {
-        char* end = nullptr;
-        errno = 0;
-        const double parsed = std::strtod(trimmedValue.c_str(), &end);
-        if (errno == ERANGE || end == trimmedValue.c_str() || *end != '\0' || !std::isfinite(parsed)) {
+        const auto parsed = internal::parseFeatureFloat(trimmedValue);
+        if (!parsed) {
             if (errorMessage) *errorMessage = "Invalid floating-point value for Heliotis feature " + name + ".";
             return false;
         }
-        result = C4Dev_writeFloat(_device, name.c_str(), parsed);
+        result = C4Dev_writeFloat(_device, name.c_str(), *parsed);
         break;
     }
     case FeatureType::String:

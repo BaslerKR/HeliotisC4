@@ -195,6 +195,10 @@ if(HELIOTISC4_BUILD_PLAYGROUND_PLUGIN)
 endif()
 
 if(HELIOTISC4_BUILD_TESTS)
+    add_executable(heliotis_c4_feature_float_test Tests/FeatureFloatTest.cpp)
+    target_link_libraries(heliotis_c4_feature_float_test PRIVATE HeliotisC4::Core)
+    add_test(NAME heliotis_c4_feature_float COMMAND heliotis_c4_feature_float_test)
+
     add_executable(heliotis_c4_sdk_layout_test
         Tests/C4UtilitySdkRuntimeTest.cpp
     )
