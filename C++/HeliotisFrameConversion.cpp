@@ -480,30 +480,30 @@ const char* frameFitWarning(const HeliotisRangeRejection::Reason reason) noexcep
     case HeliotisRangeRejection::Reason::None:
         return nullptr;
     case HeliotisRangeRejection::Reason::MissingRange:
-        return "[Heliotis C4] The frame carried no usable range part.";
+        return "The frame carried no usable range part.";
     case HeliotisRangeRejection::Reason::MissingData:
-        return "[Heliotis C4] A frame part carried no data and was omitted.";
+        return "A frame part carried no data and was omitted.";
     case HeliotisRangeRejection::Reason::InvalidDimensions:
-        return "[Heliotis C4] Frame dimensions were unusable; the delivered samples were published as one row.";
+        return "Frame dimensions were unusable; the delivered samples were published as one row.";
     case HeliotisRangeRejection::Reason::UnsupportedFormat:
-        return "[Heliotis C4] A frame part had no matching image format; its bytes were published as raw Mono8.";
+        return "A frame part had no matching image format; its bytes were published as raw Mono8.";
     case HeliotisRangeRejection::Reason::InvalidLayout:
-        return "[Heliotis C4] Frame data did not match the declared layout; it was fitted to the declared shape.";
+        return "Frame data did not match the declared layout; it was fitted to the declared shape.";
     case HeliotisRangeRejection::Reason::StrideBelowMinimum:
-        return "[Heliotis C4] Frame data stride was below the minimum; the data was fitted to the declared shape.";
+        return "Frame data stride was below the minimum; the data was fitted to the declared shape.";
     case HeliotisRangeRejection::Reason::TruncatedData:
-        return "[Heliotis C4] Frame data was shorter than the declared size; the missing samples were filled with zeros.";
+        return "Frame data was shorter than the declared size; the missing samples were filled with zeros.";
     case HeliotisRangeRejection::Reason::MissingCalibration:
     case HeliotisRangeRejection::Reason::InvalidCalibration:
     case HeliotisRangeRejection::Reason::UnsupportedGeometry:
     case HeliotisRangeRejection::Reason::UnsupportedUnit:
-        return "[Heliotis C4] Frame calibration was unusable; the range was published in its native domain.";
+        return "Frame calibration was unusable; the range was published in its native domain.";
     case HeliotisRangeRejection::Reason::SizeLimitExceeded:
-        return "[Heliotis C4] A frame part exceeded the size limit and was omitted.";
+        return "A frame part exceeded the size limit and was omitted.";
     case HeliotisRangeRejection::Reason::StorageRefused:
-        return "[Heliotis C4] Frame storage was refused.";
+        return "Frame storage was refused.";
     }
-    return "[Heliotis C4] Frame calibration was unusable; the range was published in its native domain.";
+    return "Frame calibration was unusable; the range was published in its native domain.";
 }
 
 FrameConversion convertFrame(const Frame& frame, GraphicsFrameBuilder& builder)

@@ -315,7 +315,7 @@ struct Runtime {
         auto loaded = loadSelectedLibrary(root);
 #endif
         log(LogLevel::Info,
-            "[Heliotis C4] C4Utility runtime selected: source=" + source
+            "C4Utility runtime selected: source=" + source
                 + ", root=" + root.u8string() + ", C4UTILITY_ROOT=" + envValue("C4UTILITY_ROOT")
                 + ", DIAPHUS_GENTL64_FILE=" + envValue("DIAPHUS_GENTL64_FILE") + ".");
         auto created = std::make_shared<heliotis::HeliotisC4System>(root.u8string());
@@ -351,7 +351,7 @@ struct Runtime {
         }
         if (!vendorRoot.empty() && isFallback(fs::path(vendorRoot))) {
             log(LogLevel::Warning,
-                "[Heliotis C4] Ignoring an inherited package C4UTILITY_ROOT; "
+                "Ignoring an inherited package C4UTILITY_ROOT; "
                 "an installed or configured SDK remains preferred: "
                     + vendorRoot);
         }
@@ -378,7 +378,7 @@ struct Runtime {
 
         if (!packageFallback.empty() && isCompleteRuntime(packageFallback.u8string())) {
             log(LogLevel::Warning,
-                "[Heliotis C4] No complete installed C4Utility runtime is available; "
+                "No complete installed C4Utility runtime is available; "
                 "using the package fallback: "
                     + packageFallback.u8string());
             return {normalizedAbsolute(packageFallback), "package-fallback"};
@@ -450,7 +450,7 @@ protected:
         sampleStatus();
         scheduleStatusTick();
         log(LogLevel::Info,
-            "[Heliotis C4] Device opened: " + descriptor.deviceName + " (configuration preserved).");
+            "Device opened: " + descriptor.deviceName + " (configuration preserved).");
     }
 
     void close() override { closeInternal(); }
@@ -501,7 +501,7 @@ protected:
         // fetched list stays authoritative until capture ends.
         if (m_capturing.load() || !m_c4) return;
         if (!fetchFeatures()) {
-            log(LogLevel::Warning, "[Heliotis C4] Feature refresh failed: " + m_fetchError);
+            log(LogLevel::Warning, "Feature refresh failed: " + m_fetchError);
         }
     }
 
@@ -663,7 +663,7 @@ private:
         }
         if (!fetchFeatures()) {
             log(LogLevel::Warning,
-                std::string("[Heliotis C4] Feature refresh after ") + context + " failed: " + m_fetchError);
+                std::string("Feature refresh after ") + context + " failed: " + m_fetchError);
             parametersChanged();
             return;
         }
@@ -1098,7 +1098,7 @@ protected:
             DeviceInfo info;
             info.id = stableId(device);
             if (!seenIds.insert(info.id).second) {
-                searchProblem("[Heliotis C4] Search returned the device '" + device.deviceName
+                searchProblem("Search returned the device '" + device.deviceName
                               + "' twice; the duplicate was omitted.");
                 continue;
             }
