@@ -319,6 +319,7 @@ int main()
     const auto calibratedScene = adapter.convertFrame(frame, {});
     const RangeFrame* calibratedRange = rangeOf(calibratedScene);
     if (!calibratedRange
+        || calibratedRange->rangeField.domain != MeasurementValueDomain::Calibrated
         || calibratedRange->xyCoordinateMode != RangeFrameXYCoordinateMode::PixelGrid
         || std::isfinite(calibratedRange->xScale)
         || std::isfinite(calibratedRange->yScale)
@@ -332,13 +333,14 @@ int main()
     const auto rawScene = adapter.convertFrame(frame, {});
     const RangeFrame* rawRange = rangeOf(rawScene);
     if (!rawRange
+        || rawRange->rangeField.domain != MeasurementValueDomain::Native
         || rawRange->xyCoordinateMode != RangeFrameXYCoordinateMode::PixelGrid
         || std::isfinite(rawRange->xScale)
         || std::isfinite(rawRange->yScale)
         || !rawRange->canDeriveSurface()
         || rawRange->canDerivePointCloud())
     {
-        std::cerr << "Range data without Scan3d geometry must stay a pixel-grid height map.\n";
+        std::cerr << "Range data without Scan3d geometry must stay a native pixel-grid height map.\n";
         return 1;
     }
 

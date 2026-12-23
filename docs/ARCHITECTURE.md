@@ -75,7 +75,7 @@ Parameter descriptors carry the SDK category path so the Host panel can build it
 
 ## GraphicsFrame Composition
 
-Every converted frame forms one `0:0` cohort, following the GenTL adapter id scheme. The typed Range part, or the first displayable raw part, becomes `range.0:0.<part index>` with intensity and confidence auxiliary channels. Every integer `Intensity`-class part also becomes an image `image.0:0.<part index>`: 8-bit sources become Mono8 and wider sources Mono16 with LSB-aligned declared bits. Images keep unscaled sensor codes and declare no registration edge; consumers resolve the range through the shared group. `RectifiedC` ranges are UniformPhysical, so GraphicsEngine derives point clouds and surfaces; `CalibratedC` stays a PixelGrid height map. Floating intensity parts remain range channels only.
+Every converted frame forms one `0:0` cohort, following the GenTL adapter id scheme. The typed Range part, or the first displayable raw part, becomes `range.0:0.<part index>` with intensity and confidence auxiliary channels. Every integer `Intensity`-class part also becomes an image `image.0:0.<part index>`: 8-bit sources become Mono8 and wider sources Mono16 with LSB-aligned declared bits. Images keep unscaled sensor codes and declare no registration edge; consumers resolve the range through the shared group. `RectifiedC` ranges are UniformPhysical, so GraphicsEngine derives point clouds and surfaces; `CalibratedC` stays a PixelGrid height map. Floating intensity parts remain range channels only. Range samples with missing or unusable Scan3d calibration retain their native measurement domain and remain displayable.
 
 ## Frame Metadata
 
