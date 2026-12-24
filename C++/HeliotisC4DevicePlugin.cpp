@@ -510,6 +510,8 @@ protected:
     {
         std::string endError;
         const bool stopped = !m_c4 || m_c4->stopAcquisition(&endError);
+        // The device answered, so the checks before the capture say nothing any more.
+        if (stopped && m_watch) m_watch->heard(heliotis::internal::ConnectionWatch::Clock::now());
         if (m_opened) {
             parametersChanged();
             sampleStatus();

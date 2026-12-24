@@ -51,7 +51,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for lifecycle, runtime, and val
 
 ## Capture metadata
 
-Each converted `GraphicsFrame` carries the capture facts of its multipart capture: frame metadata `frameId` is the textual `ChunkFrameID`; Playground names the frames after their source and numbers them. On every resource, `capture().camera` holds the device's vendor, model and serial number, read once when the device is opened, `capture().time` holds `ChunkTimestamp` in device ticks at one tick per nanosecond (`GraphicsClock::Device`), and `capture().attributes` holds integer `ChunkFrameID` and `ChunkTimestamp` values under their GenICam SFNC chunk names. The device offers no exposure time, so none is recorded. Missing native facts are omitted; valid zero values are retained. No host timestamp or frame ID is synthesized.
+Each converted `GraphicsFrame` carries the capture facts of its multipart capture: frame metadata `frameIndex` is `ChunkFrameID`, 0 included, and `frameId` the same as text; Playground names the frames after their source and numbers those without that chunk. On every resource, `capture().camera` holds the device's vendor, model and serial number, read once when the device is opened, `capture().time` holds `ChunkTimestamp` in device ticks at one tick per nanosecond (`GraphicsClock::Device`), and `capture().attributes` holds integer `ChunkFrameID` and `ChunkTimestamp` values under their GenICam SFNC chunk names. The device offers no exposure time, so none is recorded. Missing native facts are omitted; valid zero values are retained. No host timestamp or frame ID is synthesized.
 
 ## Installed consumer SDK plugin build
 

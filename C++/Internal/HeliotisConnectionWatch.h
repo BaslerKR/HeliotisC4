@@ -37,7 +37,7 @@ public:
         if (_answers && !_answers()) _answers = nullptr;
     }
 
-    /** A frame arrived, so the device is there. */
+    /** A frame arrived or a capture ended normally, so the device is there. */
     void heard(const Clock::time_point now)
     {
         _misses = 0;
