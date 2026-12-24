@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -46,11 +47,23 @@ enum class AcquisitionMode {
     Continuous
 };
 
+/** Receives the few messages the user has to read; `warning` marks a problem. Called from any thread. */
+using LogCallback = std::function<void(const std::string& message, bool warning)>;
+
+/** Fixed facts of an opened device; a value the device does not give stays empty. */
+struct DeviceIdentity {
+    std::string vendor;
+    std::string model;
+    std::string serialNumber;
+};
+
 struct DeviceDescriptor {
     std::int64_t interfaceIndex = -1;
     std::int64_t deviceIndex = -1;
     std::string interfaceName;
     std::string deviceName;
+    /** Serial number of the device; empty when the producer gives none. */
+    std::string serialNumber;
 };
 
 // SDK-neutral, deep-owned payload types. C4 buffers must be copied into this
@@ -68,7 +81,8 @@ enum class FramePartKind {
  *
  * `width` and `height` are the declared shape. `samples` holds exactly what the
  * SDK delivered, so a short or longer payload is kept as delivered and the
- * consumer fits it to the declared shape (zero-filling a short tail). The
+ * consumer fits it to the declared shape (zero-filling a short tail and, for
+ * channel data, marking it invalid). The
  * `std::uint8_t` alternative carries bytes whose length is not a whole number of
  * samples, or whose format is unknown; the consumer publishes them as raw Mono8.
  */

@@ -4,6 +4,7 @@
 #include "HeliotisC4System.h"
 #include "HeliotisFrameConversion.h"
 #include "Internal/C4UtilitySdkRuntime.h"
+#include "Internal/HeliotisConnectionWatch.h"
 #include "Internal/HeliotisFeatureFloat.h"
 
 #include <Playground/DevicePlugin.h>
@@ -318,7 +319,10 @@ struct Runtime {
             "C4Utility runtime selected: source=" + source
                 + ", root=" + root.u8string() + ", C4UTILITY_ROOT=" + envValue("C4UTILITY_ROOT")
                 + ", DIAPHUS_GENTL64_FILE=" + envValue("DIAPHUS_GENTL64_FILE") + ".");
-        auto created = std::make_shared<heliotis::HeliotisC4System>(root.u8string());
+        auto created = std::make_shared<heliotis::HeliotisC4System>(
+            root.u8string(), [this](const std::string& message, const bool warning) {
+                log(warning ? LogLevel::Warning : LogLevel::Info, message);
+            });
 #if defined(_WIN32)
         library = std::move(loaded);
 #endif
@@ -423,7 +427,9 @@ protected:
             throw deviceError(exception.what());
         }
         const heliotis::DeviceDescriptor descriptor = resolveDescriptor();
-        m_c4 = system->createDevice();
+        m_c4 = system->createDevice([this](const std::string& message, const bool warning) {
+            log(warning ? LogLevel::Warning : LogLevel::Info, message);
+        });
         m_statusId = m_c4->registerStatusCallback(
             [this](const heliotis::HeliotisC4Device::Status status, const bool active) {
                 if (status != heliotis::HeliotisC4Device::Status::Acquisition) return;
@@ -434,7 +440,12 @@ protected:
                 const bool wasCapturing = m_capturing.exchange(false);
                 if (m_closing.load() || !wasCapturing) return;
                 const std::string error = m_c4 ? m_c4->lastAcquisitionError() : std::string();
-                if (!error.empty()) captureFailed(error);
+                if (error.empty()) return;
+                if (m_c4->isDeviceLost()) {
+                    deviceLost(error);
+                } else {
+                    captureFailed(error);
+                }
             });
         std::string error;
         if (!m_c4->open(descriptor, &error)) throw deviceError(error);
@@ -448,9 +459,9 @@ protected:
         declareParameters();
         declareActions();
         sampleStatus();
+        m_identity = m_c4->identity();
+        m_watch.emplace([this] { return m_c4->answers(); }, heliotis::internal::ConnectionWatch::Clock::now());
         scheduleStatusTick();
-        log(LogLevel::Info,
-            "Device opened: " + descriptor.deviceName + " (configuration preserved).");
     }
 
     void close() override { closeInternal(); }
@@ -536,6 +547,7 @@ private:
     {
         if (!m_c4 && !m_counted) return;
         m_closing.store(true);
+        m_watch.reset();
         if (m_c4) {
             std::string endError;
             bool stopped = true;
@@ -742,7 +754,7 @@ private:
     {
         try {
             GraphicsFrameBuilder builder = frameBuilder();
-            heliotis::FrameConversion outcome = heliotis::convertFrame(frame, builder);
+            heliotis::FrameConversion outcome = heliotis::convertFrame(frame, builder, m_identity);
             if (outcome.anomalies.total() > 0U) {
                 std::set<heliotis::HeliotisRangeRejection::Reason> seen;
                 const auto warn = [this, &seen](const heliotis::HeliotisRangeRejection::Reason reason) {
@@ -1053,7 +1065,14 @@ private:
         runLater(
             [this] {
                 if (m_closing.load() || !m_opened) return;
-                if (!m_capturing.load()) sampleStatus();
+                // While capturing, the acquisition itself notices a lost device.
+                if (!m_capturing.load()) {
+                    if (m_watch && m_watch->lost(heliotis::internal::ConnectionWatch::Clock::now())) {
+                        deviceLost(heliotis::internal::kDeviceLostMessage);
+                        return;
+                    }
+                    sampleStatus();
+                }
                 scheduleStatusTick();
             },
             std::chrono::seconds(1));
@@ -1075,6 +1094,10 @@ private:
     std::shared_ptr<Runtime> m_runtime;
     std::unique_ptr<heliotis::HeliotisC4Device> m_c4;
     heliotis::HeliotisC4Device::CallbackId m_statusId = 0;
+    /** Asks an idle device whether it is still there; the library reports no removal. */
+    std::optional<heliotis::internal::ConnectionWatch> m_watch;
+    /** Camera facts of the capture information; written only while no capture runs. */
+    heliotis::DeviceIdentity m_identity;
     std::vector<heliotis::FeatureDescriptor> m_features;
     std::unordered_map<std::string, std::size_t> m_featureIndex;
     std::vector<DeclaredFeature> m_declared;
@@ -1134,6 +1157,10 @@ protected:
             }
             info.name = device.deviceName;
             info.details = {{"Interface", device.interfaceName}, {"Device", device.deviceName}};
+            if (!device.serialNumber.empty()) {
+                info.details.push_back({"Serial number", device.serialNumber});
+                info.exclusiveKey = cameraKey(device.serialNumber);
+            }
             m_runtime->byId[info.id] = device;
             infos.push_back(std::move(info));
         }

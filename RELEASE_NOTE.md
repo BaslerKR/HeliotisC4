@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Report a device that stops answering as lost, also while a Live waits for an external trigger. The vendor library has no such notice, so the device's timestamp register is read every two seconds.
+
+- Invalidate the points that are missing from a truncated part. Range, intensity and confidence of a short frame get their mask; before, the zero-filled points counted as measured heights.
+
+- Show the serial number of a found device and claim the camera by it, so that Playground does not let a second plugin open it. Frames name the camera vendor, model and serial number.
+
+- Write the module's messages to the Playground log and drop the trace output that never reached the user.
+
 - Mark a height map as a pixel grid unless its output is rectified. It also carried X/Y scales that are not a number, which a `GraphicsFrame` refuses.
 
 - Port the plugin to the Playground Plugin SDK v1. The device panel now uses the standard presentation, captured frames carry their device frame number and timestamp, and the package declares its C4Utility subtitle and runtime location.

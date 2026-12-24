@@ -4,6 +4,7 @@ add_library(heliotis_c4_core STATIC
     Internal/HeliotisAcquisitionPolicy.h
     Internal/HeliotisPanelAccess.h
     Internal/HeliotisPartFit.h
+    Internal/HeliotisConnectionWatch.h
     HeliotisFrameAnomalies.h
     Internal/C4UtilitySdkRuntime.cpp
     Internal/C4UtilitySdkRuntime.h
@@ -318,6 +319,15 @@ if(HELIOTISC4_BUILD_TESTS)
         COMMAND heliotis_c4_acquisition_policy_test
     )
 
+    add_executable(heliotis_c4_connection_watch_test
+        Tests/ConnectionWatchTest.cpp
+    )
+    target_link_libraries(heliotis_c4_connection_watch_test PRIVATE HeliotisC4::Core)
+    add_test(
+        NAME heliotis_c4_connection_watch
+        COMMAND heliotis_c4_connection_watch_test
+    )
+
     add_executable(heliotis_c4_panel_access_test
         Tests/HeliotisPanelAccessTest.cpp
     )
@@ -348,7 +358,7 @@ if(HELIOTISC4_BUILD_TESTS)
 endif()
 
 # Keep contract assertions active in Release validation.
-foreach(module_test IN ITEMS heliotis_c4_sdk_layout_test heliotis_c4_runtime_open_test heliotis_c4_acquisition_end_error_test heliotis_c4_frame_contract_test heliotis_c4_part_fit_test heliotis_c4_acquisition_policy_test heliotis_c4_panel_access_test heliotis_c4_feature_float_test heliotis_c4_frame_conversion_test)
+foreach(module_test IN ITEMS heliotis_c4_sdk_layout_test heliotis_c4_runtime_open_test heliotis_c4_acquisition_end_error_test heliotis_c4_frame_contract_test heliotis_c4_part_fit_test heliotis_c4_acquisition_policy_test heliotis_c4_panel_access_test heliotis_c4_feature_float_test heliotis_c4_connection_watch_test heliotis_c4_frame_conversion_test)
     if(TARGET ${module_test})
         target_compile_options(${module_test} PRIVATE
             $<$<CXX_COMPILER_ID:MSVC>:/UNDEBUG>

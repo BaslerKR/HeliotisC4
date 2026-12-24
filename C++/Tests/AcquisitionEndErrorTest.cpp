@@ -1,10 +1,12 @@
-// Regression test for stopAcquisition() end-of-acquisition errors, against a
+// Regression test for stopAcquisition() end-of-acquisition errors, the serial
+// number read at search time and a device that stops answering, against a
 // fake C4HdlC instead of the vendor library. The core sources are compiled
 // into this test; SWIG (the vendor header's own switch, defined by CMake)
 // turns the vendor declarations into plain symbols that the fakes below define.
 
 #include "HeliotisC4System.h"
 #include "Internal/C4UtilitySdkRuntime.h"
+#include "Internal/HeliotisConnectionWatch.h"
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +37,7 @@ struct _C4Buffer_Hdl {
 };
 struct _C4FeatureInfo_Hdl {
     int magic = 5;
+    const char* name = "";
 };
 
 namespace {
@@ -54,7 +57,14 @@ struct FakeState {
     bool failModeRestore = false;
     bool deliverBuffers = true;
     bool bufferDelivered = false;
+    /** False once the fake device is unplugged: its registers no longer answer. */
+    bool connected = true;
+    std::int64_t selectedDevice = -1;
 };
+
+/** The two interface features that describe the listed devices. */
+_C4FeatureInfo_Hdl deviceSelector{10, "DeviceSelector"};
+_C4FeatureInfo_Hdl deviceSerialNumber{11, "DeviceSerialNumber"};
 
 FakeState& state()
 {
@@ -191,6 +201,16 @@ C4HDL_ERROR C4If_updateDeciveList(const C4_INTERFACE, std::int64_t* count)
     return C4HDL_ERR_SUCCESS;
 }
 
+C4HDL_ERROR C4If_getFeatureList(const C4_INTERFACE, C4_FEATUREINFO** list)
+{
+    auto* features = static_cast<C4_FEATUREINFO*>(std::malloc(3U * sizeof(C4_FEATUREINFO)));
+    features[0] = &deviceSelector;
+    features[1] = &deviceSerialNumber;
+    features[2] = nullptr;
+    *list = features;
+    return C4HDL_ERR_SUCCESS;
+}
+
 C4HDL_ERROR C4If_getDeviceName(const C4_INTERFACE, std::int64_t, char* buffer, std::size_t* size)
 {
     return writeText(buffer, size, "FakeDevice");
@@ -219,6 +239,11 @@ C4HDL_ERROR C4Dev_getFeatureList(const C4_DEVICE, C4_FEATUREINFO** list)
 C4HDL_ERROR C4Dev_readInteger(const C4_DEVICE, const char* name, std::int64_t* value)
 {
     std::lock_guard<std::mutex> lock(state().mutex);
+    if (std::string(name) == "Timestamp") {
+        if (!state().connected) return fail("the device does not answer (fake)");
+        *value = 123;
+        return C4HDL_ERR_SUCCESS;
+    }
     const auto found = state().integers.find(name);
     if (found == state().integers.end()) return fail("unknown integer feature");
     *value = found->second;
@@ -242,8 +267,12 @@ C4HDL_ERROR C4Dev_writeFloat(const C4_DEVICE, const char*, const double)
     return C4HDL_ERR_SUCCESS;
 }
 
-C4HDL_ERROR C4Dev_readString(const C4_DEVICE, const char*, char*, std::size_t*)
+C4HDL_ERROR C4Dev_readString(const C4_DEVICE, const char* name, char* buffer, std::size_t* size)
 {
+    const std::string key = name;
+    if (key == "DeviceVendorName") return writeText(buffer, size, "Heliotis");
+    if (key == "DeviceModelName") return writeText(buffer, size, "H8 (fake)");
+    if (key == "DeviceSerialNumber") return writeText(buffer, size, "SN-1234");
     return fail("unknown string feature");
 }
 
@@ -449,9 +478,17 @@ C4HDL_ERROR C4Ftr_getType(const C4_FEATUREINFO, Type_e* type)
     return C4HDL_ERR_SUCCESS;
 }
 
-C4HDL_ERROR C4Ftr_getName(const C4_FEATUREINFO, char* buffer, std::size_t* size)
+C4HDL_ERROR C4Ftr_getName(const C4_FEATUREINFO feature, char* buffer, std::size_t* size)
 {
-    return writeText(buffer, size, "");
+    return writeText(buffer, size, feature->name);
+}
+
+C4HDL_ERROR C4Ftr_writeInteger(const C4_FEATUREINFO feature, const std::int64_t value)
+{
+    if (feature != &deviceSelector) return fail("only the device selector is written");
+    std::lock_guard<std::mutex> lock(state().mutex);
+    state().selectedDevice = value;
+    return C4HDL_ERR_SUCCESS;
 }
 
 C4HDL_ERROR C4Ftr_getCategory(const C4_FEATUREINFO, char* buffer, std::size_t* size)
@@ -515,9 +552,11 @@ C4HDL_ERROR C4Ftr_readFloat(const C4_FEATUREINFO, double*)
     return fail("feature value unavailable");
 }
 
-C4HDL_ERROR C4Ftr_readString(const C4_FEATUREINFO, char* buffer, std::size_t* size)
+C4HDL_ERROR C4Ftr_readString(const C4_FEATUREINFO feature, char* buffer, std::size_t* size)
 {
-    return writeText(buffer, size, "");
+    if (feature != &deviceSerialNumber) return writeText(buffer, size, "");
+    std::lock_guard<std::mutex> lock(state().mutex);
+    return writeText(buffer, size, state().selectedDevice == 0 ? "SN-1234" : "");
 }
 
 int main()
@@ -540,12 +579,42 @@ int main()
         state().diaphusPath = layout.diaphusProducer.u8string();
     }
 
-    auto system = std::make_unique<heliotis::HeliotisC4System>(root.u8string());
+    std::mutex logMutex;
+    std::vector<std::string> messages;
+    const heliotis::LogCallback keep = [&logMutex, &messages](const std::string& message, bool) {
+        std::lock_guard<std::mutex> lock(logMutex);
+        messages.push_back(message);
+    };
+    const auto logged = [&logMutex, &messages](const char* text) {
+        std::lock_guard<std::mutex> lock(logMutex);
+        return std::any_of(messages.begin(), messages.end(), [text](const std::string& message) {
+            return message.find(text) != std::string::npos;
+        });
+    };
+
+    auto system = std::make_unique<heliotis::HeliotisC4System>(root.u8string(), keep);
     std::string error;
     const auto devices = system->discoverDevices(&error);
     if (!check(error.empty() && devices.size() == 1U, "fake discovery must find one device")) return 1;
+    if (!check(devices.front().serialNumber == "SN-1234", "the search must give the serial number")) return 1;
     auto device = system->createDevice();
     if (!check(device->open(devices.front(), &error), "fake device must open")) return 1;
+    {
+        const heliotis::DeviceIdentity identity = device->identity();
+        if (!check(identity.vendor == "Heliotis" && identity.model == "H8 (fake)"
+                       && identity.serialNumber == "SN-1234" && logged("serial number SN-1234"),
+                   "open must keep and log the identity of the device")) {
+            return 1;
+        }
+    }
+    const auto connect = [](const bool connected) {
+        std::lock_guard<std::mutex> lock(state().mutex);
+        state().connected = connected;
+    };
+    if (!check(device->answers(), "a connected idle device answers")) return 1;
+    connect(false);
+    if (!check(!device->answers(), "an unplugged idle device does not answer")) return 1;
+    connect(true);
 
     Recorder recorder;
     const auto frameCallback = [&recorder](heliotis::Frame&& frame) { recorder.onFrame(std::move(frame)); };
@@ -650,6 +719,40 @@ int main()
                    "a user stop during Live must end without an error")) {
             return 1;
         }
+    }
+
+    // A Live without images goes on while the device answers ...
+    const auto startLive = [&]() {
+        std::string startError;
+        return device->startAcquisition(heliotis::AcquisitionMode::Continuous, frameCallback, &startError);
+    };
+    const auto lossTime = std::chrono::seconds(heliotis::internal::ConnectionWatch::kInterval
+                                               * (heliotis::internal::ConnectionWatch::kMisses + 1));
+    if (!check(startLive(), "silent live must start")) return 1;
+    std::this_thread::sleep_for(lossTime);
+    if (!check(device->isAcquiring() && !device->isDeviceLost() && device->lastAcquisitionError().empty(),
+               "a healthy device that waits for a trigger must stay armed")) {
+        return 1;
+    }
+    // ... and ends with the reason once it no longer does, also when the SDK stop fails then.
+    script("Continuous", true, false, false);
+    connect(false);
+    const auto deadline = std::chrono::steady_clock::now() + lossTime * 2;
+    while (device->isAcquiring() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (!check(!device->isAcquiring() && device->isDeviceLost()
+                   && device->lastAcquisitionError() == heliotis::internal::kDeviceLostMessage,
+               "an unplugged device must end the Live with the reason")) {
+        return 1;
+    }
+    // Opening again forgets the loss.
+    connect(true);
+    script("Continuous", false, false, true);
+    static_cast<void>(device->stopAcquisition());
+    device->close();
+    if (!check(device->open(devices.front(), &error) && !device->isDeviceLost(), "reopening must clear the loss")) {
+        return 1;
     }
 
     device->close();

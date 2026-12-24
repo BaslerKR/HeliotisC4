@@ -125,11 +125,12 @@ struct AnomalyContext {
     }
 };
 
-[[nodiscard]] bool hasNonFiniteSamples(const FramePart& part, const std::size_t limit)
+/** True when a point of the grid has no value: the part ends early or delivered a non-finite sample. */
+[[nodiscard]] bool hasInvalidPoints(const FramePart& part, const Fit& fit)
 {
+    if (fit.available < fit.expected) return true;
     return std::visit([&](const auto& values) {
-        const std::size_t count = (std::min)(values.size(), limit);
-        for (std::size_t index = 0; index < count; ++index) {
+        for (std::size_t index = 0; index < fit.available; ++index) {
             if (!std::isfinite(convertedSample(values[index], part.sampleScale))) return true;
         }
         return false;
@@ -148,7 +149,7 @@ void writeConvertedSamples(const FramePart& part, const Fit& fit, float* destina
     }, part.samples);
     for (std::size_t index = fit.available; index < fit.expected; ++index) {
         destination[index] = 0.0F;
-        if (mask != nullptr) mask[index] = 1U;
+        if (mask != nullptr) mask[index] = 0U; // Not measured: a zero here is not a height.
     }
 }
 
@@ -365,18 +366,18 @@ struct PlannedRange {
                                            planned.confidenceFit);
 
     GraphicsRangeChannel channels = GraphicsRangeChannel::None;
-    if (hasNonFiniteSamples(rangePart, rangeFit.available)) channels |= GraphicsRangeChannel::ValidMask;
+    if (hasInvalidPoints(rangePart, rangeFit)) channels |= GraphicsRangeChannel::ValidMask;
     if (holdsRawSamples(rangePart)) channels |= GraphicsRangeChannel::RangeRaw;
     if (planned.intensityPart != nullptr) {
         channels |= GraphicsRangeChannel::Intensity;
-        if (hasNonFiniteSamples(*planned.intensityPart, planned.intensityFit.available)) {
+        if (hasInvalidPoints(*planned.intensityPart, planned.intensityFit)) {
             channels |= GraphicsRangeChannel::IntensityValidMask;
         }
         if (holdsRawSamples(*planned.intensityPart)) channels |= GraphicsRangeChannel::IntensityRaw;
     }
     if (planned.confidencePart != nullptr) {
         channels |= GraphicsRangeChannel::Confidence;
-        if (hasNonFiniteSamples(*planned.confidencePart, planned.confidenceFit.available)) {
+        if (hasInvalidPoints(*planned.confidencePart, planned.confidenceFit)) {
             channels |= GraphicsRangeChannel::ConfidenceValidMask;
         }
         if (holdsRawSamples(*planned.confidencePart)) channels |= GraphicsRangeChannel::ConfidenceRaw;
@@ -446,11 +447,14 @@ struct PlannedRange {
     return "Raw Part";
 }
 
-/** Device-reported chunk facts of this capture, on every resource. */
+/** Device-reported facts of this capture, on every resource. */
 template <typename Resource>
-void stampCapture(Resource& resource, const Frame& frame)
+void stampCapture(Resource& resource, const Frame& frame, const heliotis::DeviceIdentity& camera)
 {
     GraphicsCaptureInfo& capture = resource.capture();
+    capture.camera.vendor = camera.vendor;
+    capture.camera.model = camera.model;
+    capture.camera.serialNumber = camera.serialNumber;
     if (frame.timestampNs) {
         capture.time.ticks = *frame.timestampNs;
         capture.time.ticksPerSecond = 1000000000ULL;
@@ -486,7 +490,8 @@ const char* frameFitWarning(const HeliotisRangeRejection::Reason reason) noexcep
     case HeliotisRangeRejection::Reason::StrideBelowMinimum:
         return "Frame data stride was below the minimum; the data was fitted to the declared shape.";
     case HeliotisRangeRejection::Reason::TruncatedData:
-        return "Frame data was shorter than the declared size; the missing samples were filled with zeros.";
+        return "Frame data was shorter than the declared size; the missing points are zero and, "
+               "in the range data, marked invalid.";
     case HeliotisRangeRejection::Reason::MissingCalibration:
     case HeliotisRangeRejection::Reason::InvalidCalibration:
     case HeliotisRangeRejection::Reason::UnsupportedGeometry:
@@ -500,7 +505,7 @@ const char* frameFitWarning(const HeliotisRangeRejection::Reason reason) noexcep
     return "Frame calibration was unusable; the range was published in its native domain.";
 }
 
-FrameConversion convertFrame(const Frame& frame, GraphicsFrameBuilder& builder)
+FrameConversion convertFrame(const Frame& frame, GraphicsFrameBuilder& builder, const DeviceIdentity& camera)
 {
     FrameConversion outcome;
     outcome.anomalies = frame.anomalies;
@@ -564,7 +569,7 @@ FrameConversion convertFrame(const Frame& frame, GraphicsFrameBuilder& builder)
         image->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(image->pixelFormat);
         image->frameSequence = frame.sequence;
         if (plan.leastSignificant) image->bitAlignment = GraphicsImageBitAlignment::LeastSignificant;
-        stampCapture(image, frame);
+        stampCapture(image, frame, camera);
         images.push_back(image);
     }
 
@@ -574,7 +579,7 @@ FrameConversion convertFrame(const Frame& frame, GraphicsFrameBuilder& builder)
                                       rangePlan->height, rangePlan->channels, "Range", kResourceGroup);
         RangeFrame& fields = *range;
         fields = rangePlan->fields;
-        stampCapture(range, frame);
+        stampCapture(range, frame, camera);
         rangeResource = range;
     }
 

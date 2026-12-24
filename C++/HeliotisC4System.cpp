@@ -1,5 +1,6 @@
 #include "HeliotisC4System.h"
 #include "Internal/HeliotisAcquisitionPolicy.h"
+#include "Internal/HeliotisConnectionWatch.h"
 #include "Internal/HeliotisPanelAccess.h"
 #include "Internal/HeliotisPartFit.h"
 #include "Internal/HeliotisFeatureFloat.h"
@@ -12,9 +13,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
-#include <iostream>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -37,8 +38,6 @@ std::string operationError(const char* operation, const C4HDL_ERROR result)
     return std::string(operation) + " returned C4Utility code "
         + std::to_string(static_cast<long long>(result)) + ": " + lastSdkError();
 }
-
-void logInfo(const std::string& message);
 
 bool checkBufferOperation(
     const C4HDL_ERROR result,
@@ -101,8 +100,6 @@ std::optional<std::uint32_t> copyBufferPartBytes(
             if (errorMessage) *errorMessage = operationError(operation, result);
             return std::nullopt;
         }
-        logInfo(std::string(operation) + " requested receive capacity "
-            + std::to_string(capacity) + " byte(s); retrying with the SDK-required size.");
     }
     if (errorMessage) {
         *errorMessage = std::string(operation) + " still reports an insufficient buffer after retrying with the SDK-required size.";
@@ -153,9 +150,6 @@ bool readBufferPartDimensions(
                 + std::to_string(dimensionBytes) + "); retrying with "
                 + std::to_string(roundedBytes) + " bytes.";
         }
-        logInfo("C4Buf_getPartDimension part " + std::to_string(partIndex)
-            + " requested " + std::to_string(dimensionBytes) + " byte(s); retrying with "
-            + std::to_string(roundedBytes) + " byte(s).");
         dimensions->assign(static_cast<std::size_t>(roundedBytes / sizeof(std::int64_t)), 0);
         dimensionBytes = static_cast<std::uint32_t>(roundedBytes);
         result = C4Buf_getPartDimension(buffer, partIndex, dimensions->data(), &dimensionBytes);
@@ -258,24 +252,6 @@ private:
     C4_HANDLER _handler = nullptr;
 };
 
-std::mutex& diagnosticLogMutex()
-{
-    static std::mutex mutex;
-    return mutex;
-}
-
-void logInfo(const std::string& message)
-{
-    std::lock_guard<std::mutex> lock(diagnosticLogMutex());
-    std::cout << "[Heliotis C4] " << message << std::endl;
-}
-
-void logWarning(const std::string& message)
-{
-    std::lock_guard<std::mutex> lock(diagnosticLogMutex());
-    std::cerr << "[Heliotis C4] " << message << std::endl;
-}
-
 template <typename Reader>
 std::string readSdkString(Reader&& reader, std::string* errorMessage)
 {
@@ -292,6 +268,39 @@ std::string readSdkString(Reader&& reader, std::string* errorMessage)
     }
     if (errorMessage) *errorMessage = "C4Utility returned an invalid string buffer size.";
     return {};
+}
+
+/**
+ * Serial number of one listed device, read from the interface without opening the device.
+ * DeviceSelector is a selector of the producer on this computer; nothing is written to the device.
+ * Empty when the producer gives no serial number.
+ */
+std::string listedSerialNumber(const C4_INTERFACE interfaceHandle, const std::int64_t deviceIndex)
+{
+    C4_FEATUREINFO* features = nullptr;
+    if (C4If_getFeatureList(interfaceHandle, &features) != C4HDL_ERR_SUCCESS || !features) return {};
+    const auto find = [features](const char* wanted) -> C4_FEATUREINFO {
+        for (std::size_t index = 0; index < 4096 && features[index] != nullptr; ++index) {
+            const C4_FEATUREINFO feature = features[index];
+            std::string error;
+            const std::string name = readSdkString(
+                [feature](char* buffer, std::size_t* size) { return C4Ftr_getName(feature, buffer, size); },
+                &error);
+            if (name == wanted) return feature;
+        }
+        return nullptr;
+    };
+    const C4_FEATUREINFO selector = find("DeviceSelector");
+    const C4_FEATUREINFO serial = find("DeviceSerialNumber");
+    std::string result;
+    if (selector && serial && C4Ftr_writeInteger(selector, deviceIndex) == C4HDL_ERR_SUCCESS) {
+        std::string error;
+        result = readSdkString(
+            [serial](char* buffer, std::size_t* size) { return C4Ftr_readString(serial, buffer, size); },
+            &error);
+    }
+    C4Ftr_release(features);
+    return result;
 }
 
 FeatureType featureType(const Type_e value)
@@ -418,16 +427,6 @@ bool readDeviceEnumerationValue(
     return true;
 }
 
-/** Reads an enumeration and formats an unavailable value for diagnostics. */
-std::string readDeviceEnumeration(const C4_DEVICE device, const char* name)
-{
-    std::string value;
-    std::string error;
-    return readDeviceEnumerationValue(device, name, &value, &error)
-        ? value
-        : std::string("<unavailable: ") + error + ">";
-}
-
 /** Reads a string feature for acquisition diagnostics. */
 std::string readDeviceString(const C4_DEVICE device, const char* name)
 {
@@ -438,17 +437,6 @@ std::string readDeviceString(const C4_DEVICE device, const char* name)
         },
         &error);
     return error.empty() ? value : std::string("<unavailable: ") + error + ">";
-}
-
-/** Reads a floating-point feature for acquisition diagnostics. */
-std::string readDeviceFloat(const C4_DEVICE device, const char* name)
-{
-    double value = 0.0;
-    const C4HDL_ERROR result = C4Dev_readFloat(device, name, &value);
-    if (result != C4HDL_ERR_SUCCESS) return "<unavailable: " + operationError("C4Dev_readFloat", result) + ">";
-    std::ostringstream formatted;
-    formatted << std::setprecision(12) << value;
-    return formatted.str();
 }
 
 /** Reads an integer feature for acquisition diagnostics. */
@@ -494,74 +482,27 @@ internal::PanelSdkOps makePanelOps(
 }
 
 /** Reads immutable device identity fields so hardware and firmware changes are visible. */
-std::string deviceIdentitySummary(const C4_DEVICE device)
+DeviceIdentity readDeviceIdentity(const C4_DEVICE device)
 {
-    return "vendor=" + readDeviceString(device, "DeviceVendorName")
-        + ", model=" + readDeviceString(device, "DeviceModelName")
-        + ", serial=" + readDeviceString(device, "DeviceSerialNumber")
-        + ", firmware=" + readDeviceString(device, "DeviceFirmwareVersion");
+    // An unavailable value stays empty: it goes into capture information, not only into a text.
+    const auto read = [device](const char* name) {
+        std::string error;
+        const std::string value = readSdkString(
+            [device, name](char* buffer, std::size_t* size) { return C4Dev_readString(device, name, buffer, size); },
+            &error);
+        return error.empty() ? value : std::string();
+    };
+    return {read("DeviceVendorName"), read("DeviceModelName"), read("DeviceSerialNumber")};
 }
 
-/** Reads the current trigger cursor without changing any selector. */
-std::string currentTriggerCursorSummary(const C4_DEVICE device)
+/**
+ * Reads the free-running timestamp counter of the device, which changes nothing. No cache can
+ * answer for it, so only a device that is there does.
+ */
+bool deviceAnswers(const C4_DEVICE device)
 {
-    return "selector=" + readDeviceEnumeration(device, "TriggerSelector")
-        + ", mode=" + readDeviceEnumeration(device, "TriggerMode")
-        + ", source=" + readDeviceEnumeration(device, "TriggerSource");
-}
-
-/** Reads motion state without changing any device feature. */
-std::string motionDeviceStateSummary(const C4_DEVICE device)
-{
-    return "StageType=" + readDeviceEnumeration(device, "StageType")
-        + ", StageInitMode=" + readDeviceEnumeration(device, "StageInitMode")
-        + ", StageInitialized=" + readDeviceInteger(device, "StageInitialized")
-        + ", StageInMotion=" + readDeviceInteger(device, "StageInMotion")
-        + ", Position=" + readDeviceFloat(device, "Position")
-        + ", ScanPosition=" + readDeviceFloat(device, "ScanPosition")
-        + ", ScanRange=" + readDeviceFloat(device, "ScanRange")
-        + ", ScanSpeed=" + readDeviceFloat(device, "ScanSpeed")
-        + ", GeneralSpeed=" + readDeviceFloat(device, "GeneralSpeed")
-        + ", ScanMode=" + readDeviceEnumeration(device, "ScanMode");
-}
-
-/** Reads the encoder and scan settings controlled by the explicit H8 profile. */
-std::string deviceMotionConfigurationSummary(const C4_DEVICE device)
-{
-    return "EncoderSelector=" + readDeviceEnumeration(device, "EncoderSelector")
-        + ", EncoderInverter=" + readDeviceInteger(device, "EncoderInverter")
-        + ", EncoderResolution=" + readDeviceFloat(device, "EncoderResolution")
-        + ", ScanPosition=" + readDeviceFloat(device, "ScanPosition")
-        + ", ScanRange=" + readDeviceFloat(device, "ScanRange")
-        + ", ScanSpeed=" + readDeviceFloat(device, "ScanSpeed")
-        + ", GeneralSpeed=" + readDeviceFloat(device, "GeneralSpeed")
-        + ", ScanMode=" + readDeviceEnumeration(device, "ScanMode");
-}
-
-/** Reads a non-mutating snapshot of capture, payload, processing, and motion settings. */
-std::string deviceConfigurationSnapshotSummary(const C4_DEVICE device)
-{
-    return "AcquisitionMode=" + readDeviceEnumeration(device, "AcquisitionMode")
-        + ", DeviceOperationMode=" + readDeviceEnumeration(device, "DeviceOperationMode")
-        + ", UserSetSelector=" + readDeviceEnumeration(device, "UserSetSelector")
-        + ", UserSetDefault=" + readDeviceEnumeration(device, "UserSetDefault")
-        + ", ComponentCursor={selector=" + readDeviceEnumeration(device, "ComponentSelector")
-        + ", enabled=" + readDeviceInteger(device, "ComponentEnable") + "}"
-        + ", ChunkModeActive=" + readDeviceInteger(device, "ChunkModeActive")
-        + ", ChunkCursor={selector=" + readDeviceEnumeration(device, "ChunkSelector")
-        + ", enabled=" + readDeviceInteger(device, "ChunkEnable") + "}"
-        + ", PayloadSize=" + readDeviceInteger(device, "PayloadSize")
-        + ", EncoderCursor={selector=" + readDeviceEnumeration(device, "EncoderSelector")
-        + ", inverter=" + readDeviceInteger(device, "EncoderInverter")
-        + ", value=" + readDeviceInteger(device, "EncoderValue")
-        + ", resolutionNm=" + readDeviceFloat(device, "EncoderResolution") + "}"
-        + ", Scan3dExtractionMethod=" + readDeviceEnumeration(device, "Scan3dExtractionMethod")
-        + ", Scan3dScalingMethod=" + readDeviceEnumeration(device, "Scan3dScalingMethod")
-        + ", Scan3dDistanceUnit=" + readDeviceEnumeration(device, "Scan3dDistanceUnit")
-        + ", TargetVerticalSpacing=" + readDeviceFloat(device, "TargetVerticalSpacing")
-        + ", ExposureRatio=" + readDeviceFloat(device, "ExposureRatio")
-        + ", Motion={" + motionDeviceStateSummary(device) + "}"
-        + ", CurrentTrigger={" + currentTriggerCursorSummary(device) + "}";
+    std::int64_t ticks = 0;
+    return C4Dev_readInteger(device, "Timestamp", &ticks) == C4HDL_ERR_SUCCESS;
 }
 
 using internal::TriggerSelectorState;
@@ -660,47 +601,6 @@ std::string triggerConfigurationSnapshotSummary(const TriggerConfigurationSnapsh
     return summary.str();
 }
 
-/** Reads every selector-dependent acquisition status and restores its cursor. */
-std::string acquisitionStatusSnapshotSummary(const C4_DEVICE device)
-{
-    std::string originalSelector;
-    std::string selectorError;
-    if (!readDeviceEnumerationValue(
-            device, "AcquisitionStatusSelector", &originalSelector, &selectorError)) {
-        return "selector=<unavailable: " + selectorError + ">";
-    }
-
-    static constexpr std::array<const char*, 4> selectors{{
-        "FrameTriggerWait",
-        "RecordingTriggerWait",
-        "FrameActive",
-        "RecordingActive",
-    }};
-    std::ostringstream summary;
-    summary << "selected=" << originalSelector;
-    for (const char* selector : selectors) {
-        const C4HDL_ERROR selectResult = C4Dev_writeEnumeration(
-            device, "AcquisitionStatusSelector", selector);
-        summary << ", " << selector << "=";
-        if (selectResult != C4HDL_ERR_SUCCESS) {
-            summary << "<unavailable: "
-                    << operationError("C4Dev_writeEnumeration(AcquisitionStatusSelector)", selectResult)
-                    << ">";
-            continue;
-        }
-        summary << readDeviceInteger(device, "AcquisitionStatus");
-    }
-
-    const C4HDL_ERROR restoreResult = C4Dev_writeEnumeration(
-        device, "AcquisitionStatusSelector", originalSelector.c_str());
-    if (restoreResult != C4HDL_ERR_SUCCESS) {
-        summary << ", selectorRestore=<failed: "
-                << operationError("C4Dev_writeEnumeration(AcquisitionStatusSelector restore)", restoreResult)
-                << ">";
-    }
-    return summary.str();
-}
-
 /** Reads one selector-dependent integer status and restores its selector cursor. */
 std::string selectorStatusValue(
     const C4_DEVICE device,
@@ -737,35 +637,6 @@ std::string selectorStatusValue(
     return value + " (selector restore failed: "
         + operationError(restoreOperation.c_str(), restoreResult)
         + ")";
-}
-
-/** Reads calculated H8 recording and motion values before transport is armed. */
-std::string surfaceRecordingPlanSummary(const C4_DEVICE device)
-{
-    return "VerticalSegmentSelector=" + readDeviceEnumeration(device, "VerticalSegmentSelector")
-        + ", ActualVerticalSpacing=" + readDeviceFloat(device, "ActualVerticalSpacing")
-        + ", ActualScanRange=" + readDeviceFloat(device, "ActualScanRange")
-        + ", RecordingNFrames=" + readDeviceInteger(device, "RecordingNFrames")
-        + ", OverallRecordingNFrames=" + readDeviceInteger(device, "OverallRecordingNFrames")
-        + ", FrameRate=" + readDeviceFloat(device, "FrameRate")
-        + ", StartPosition=" + readDeviceFloat(device, "StartPosition")
-        + ", TriggerPosition=" + readDeviceFloat(device, "TriggerPosition")
-        + ", EndPosition=" + readDeviceFloat(device, "EndPosition")
-        + ", ScanPositionMin=" + readDeviceFloat(device, "ScanPositionMin")
-        + ", ScanPositionMax=" + readDeviceFloat(device, "ScanPositionMax");
-}
-
-/** Reads state that distinguishes a trigger wait, motion wait, and re-arm issue. */
-std::string acquisitionDeviceStateSummary(const C4_DEVICE device)
-{
-    return deviceConfigurationSnapshotSummary(device)
-        + ", RecordingActive=" + readDeviceInteger(device, "RecordingActive")
-        + ", AcquisitionStatuses={" + acquisitionStatusSnapshotSummary(device) + "}"
-        + ", TransferStatus[Streaming]=" + selectorStatusValue(
-            device, "TransferStatusSelector", "TransferStatus", "Streaming")
-        + ", StageStatus[InMotion]=" + selectorStatusValue(
-            device, "StageStatusSelector", "StageStatus", "InMotion")
-        + ", LastErrorMessage=" + readDeviceString(device, "LastErrorMessage");
 }
 
 /** Classifies the acquisition state reached after a terminal buffer wait. */
@@ -876,7 +747,6 @@ bool writeAndVerifyEnumeration(
 /** Validates TriggerSoftware access while the cursor is FrameStart. */
 bool validateFrameStartSoftwareTrigger(
     const C4_DEVICE device,
-    std::string* diagnosticSummary,
     std::string* errorMessage)
 {
     std::string originalSelector;
@@ -902,24 +772,6 @@ bool validateFrameStartSoftwareTrigger(
     std::string metadataError;
     const bool metadataAvailable = findFeatureMetadata(
         device, "TriggerSoftware", &triggerType, &triggerAccess, &metadataError);
-
-    std::int64_t triggerDivider = 0;
-    const C4HDL_ERROR dividerResult = C4Dev_readInteger(
-        device, "TriggerDivider", &triggerDivider);
-    std::int64_t triggerMultiplier = 0;
-    const C4HDL_ERROR multiplierResult = C4Dev_readInteger(
-        device, "TriggerMultiplier", &triggerMultiplier);
-    if (diagnosticSummary) {
-        *diagnosticSummary = "activation=" + readDeviceEnumeration(device, "TriggerActivation")
-            + ", overlap=" + readDeviceEnumeration(device, "TriggerOverlap")
-            + ", delayUs=" + readDeviceFloat(device, "TriggerDelay")
-            + ", divider=" + (dividerResult == C4HDL_ERR_SUCCESS
-                ? std::to_string(triggerDivider)
-                : "<unavailable: " + operationError("C4Dev_readInteger(TriggerDivider)", dividerResult) + ">")
-            + ", multiplier=" + (multiplierResult == C4HDL_ERR_SUCCESS
-                ? std::to_string(triggerMultiplier)
-                : "<unavailable: " + operationError("C4Dev_readInteger(TriggerMultiplier)", multiplierResult) + ">");
-    }
 
     std::string restoreError;
     if (selectorChanged) {
@@ -1064,7 +916,8 @@ std::string readFeatureValue(const C4_FEATUREINFO feature, const FeatureType typ
 
 } // namespace
 
-HeliotisC4System::HeliotisC4System(const std::string& sdkRoot)
+HeliotisC4System::HeliotisC4System(const std::string& sdkRoot, LogCallback log)
+    : _log(std::move(log))
 {
     if (sdkRoot.empty()) throw std::runtime_error("C4Utility SDK root is empty.");
     const auto layout = internal::C4UtilitySdkRuntime::fromRoot(sdkRoot);
@@ -1112,17 +965,12 @@ HeliotisC4System::HeliotisC4System(const std::string& sdkRoot)
             return C4Hdl_getDiaphusVersion(openedHandler, buffer, size);
         },
         &diaphusVersionError);
-    if (!c4HdlVersionError.empty() || !diaphusVersionError.empty()) {
-        logWarning("C4Utility runtime version query was incomplete: C4Hdl="
-            + (c4HdlVersionError.empty() ? std::string("available") : c4HdlVersionError)
-            + ", Diaphus="
-            + (diaphusVersionError.empty() ? std::string("available") : diaphusVersionError) + ".");
+    if (_log) {
+        _log("C4Utility runtime opened: C4Hdl "
+                 + (c4HdlVersion.empty() ? std::string("<unavailable>") : c4HdlVersion) + ", Diaphus "
+                 + (diaphusVersion.empty() ? std::string("<unavailable>") : diaphusVersion) + ".",
+             false);
     }
-    logInfo("C4Utility runtime opened: C4HdlVersion="
-        + (c4HdlVersion.empty() ? std::string("<unavailable>") : c4HdlVersion)
-        + ", DiaphusVersion="
-        + (diaphusVersion.empty() ? std::string("<unavailable>") : diaphusVersion)
-        + ", producer=" + diaphusLocation + ".");
     _handler = handlerGuard.release();
 }
 
@@ -1146,10 +994,8 @@ std::vector<DeviceDescriptor> HeliotisC4System::discoverDevices(std::string* err
 
     std::int64_t interfaceCount = 0;
     if (!check(C4Hdl_updateInterfaceList(_handler, &interfaceCount), errorMessage)) {
-        logWarning("Interface discovery failed: " + (errorMessage ? *errorMessage : lastSdkError()));
         return devices;
     }
-    logInfo("Discovery found " + std::to_string(interfaceCount) + " C4 interface(s).");
 
     for (std::int64_t interfaceIndex = 0; interfaceIndex < interfaceCount; ++interfaceIndex) {
         const std::string interfaceName = readSdkString(
@@ -1179,23 +1025,22 @@ std::vector<DeviceDescriptor> HeliotisC4System::discoverDevices(std::string* err
                 C4If_release(interfaceHandle);
                 return {};
             }
-            devices.push_back({interfaceIndex, deviceIndex, interfaceName, deviceName});
-            logInfo("Discovered device [interface=" + std::to_string(interfaceIndex)
-                + ", device=" + std::to_string(deviceIndex) + "]: " + deviceName + ".");
+            devices.push_back({interfaceIndex, deviceIndex, interfaceName, deviceName,
+                               listedSerialNumber(interfaceHandle, deviceIndex)});
         }
         C4If_release(interfaceHandle);
     }
-    logInfo("Discovery completed with " + std::to_string(devices.size()) + " Heliotis device(s).");
     return devices;
 }
 
-std::unique_ptr<HeliotisC4Device> HeliotisC4System::createDevice()
+std::unique_ptr<HeliotisC4Device> HeliotisC4System::createDevice(LogCallback log)
 {
-    return std::make_unique<HeliotisC4Device>(this);
+    return std::make_unique<HeliotisC4Device>(this, log ? std::move(log) : _log);
 }
 
-HeliotisC4Device::HeliotisC4Device(HeliotisC4System* system)
+HeliotisC4Device::HeliotisC4Device(HeliotisC4System* system, LogCallback log)
     : _system(system)
+    , _log(std::move(log))
 {
 }
 
@@ -1217,8 +1062,6 @@ bool HeliotisC4Device::open(const DeviceDescriptor& descriptor, std::string* err
             return false;
         }
     }
-    logInfo("Opening device [interface=" + std::to_string(descriptor.interfaceIndex)
-        + ", device=" + std::to_string(descriptor.deviceIndex) + "]: " + descriptor.deviceName + ".");
     if (!_system) {
         if (errorMessage) *errorMessage = "C4Utility system is unavailable.";
         return false;
@@ -1238,7 +1081,6 @@ bool HeliotisC4Device::open(const DeviceDescriptor& descriptor, std::string* err
         }
         std::int64_t interfaceCount = 0;
         if (!check(C4Hdl_updateInterfaceList(_system->_handler, &interfaceCount), errorMessage)) return false;
-        logInfo("Device open refreshed " + std::to_string(interfaceCount) + " C4 interface(s).");
         if (descriptor.interfaceIndex >= interfaceCount) {
             if (errorMessage) {
                 *errorMessage = "The selected Heliotis interface is no longer present in the refreshed interface list.";
@@ -1292,9 +1134,6 @@ bool HeliotisC4Device::open(const DeviceDescriptor& descriptor, std::string* err
             C4If_release(interfaceHandle);
             return false;
         }
-        logInfo("Device identity verified before open: interface="
-            + (currentInterfaceName.empty() ? descriptor.interfaceName : currentInterfaceName)
-            + ", device=" + (currentDeviceName.empty() ? descriptor.deviceName : currentDeviceName) + ".");
         if (!check(C4If_openDevice(interfaceHandle, &deviceHandle, descriptor.deviceIndex), errorMessage)) {
             C4If_release(interfaceHandle);
             return false;
@@ -1309,21 +1148,24 @@ bool HeliotisC4Device::open(const DeviceDescriptor& descriptor, std::string* err
         _panelMetadata.clear();
         _panelMetadataLoaded = false;
         _requiresReconnect = false;
+        _deviceLost = false;
         _lastAcquisitionError.clear();
         _acquisitionEndError.clear();
     }
-    logInfo("Opened device identity: " + deviceIdentitySummary(deviceHandle) + ".");
-    logInfo("Device open preserved the existing configuration; no capture profile, user set, motion command, or trigger value was applied. Initial snapshot: "
-        + deviceConfigurationSnapshotSummary(deviceHandle) + ".");
+    const DeviceIdentity identity = readDeviceIdentity(deviceHandle);
+    {
+        std::lock_guard<std::mutex> stateLock(_stateMutex);
+        _identity = identity;
+    }
+    log("Opened " + identity.vendor + " " + identity.model + ", serial number " + identity.serialNumber
+        + ", firmware " + readDeviceString(deviceHandle, "DeviceFirmwareVersion") + " (configuration preserved).");
     dispatchConnectionStatus(true);
     if (!isOpened()) {
         if (errorMessage) {
             *errorMessage = "The Heliotis connection was closed by a connection-status callback during open.";
         }
-        logWarning("Device open was cancelled by a reentrant connection-status callback.");
         return false;
     }
-    logInfo("Device connection opened: " + descriptor.deviceName + ".");
     return true;
 }
 
@@ -1333,7 +1175,6 @@ void HeliotisC4Device::close()
     requestCancelInitialization();
     bool callbackThread = false;
     bool initializationThread = false;
-    bool initializationPending = false;
     {
         std::lock_guard<std::mutex> stateLock(_stateMutex);
         callbackThread = (_activeStatusDispatching
@@ -1341,25 +1182,15 @@ void HeliotisC4Device::close()
             || _acquisitionWorkerThreadId == std::this_thread::get_id();
         initializationThread = _initializing
             && _initializationThreadId == std::this_thread::get_id();
-        initializationPending = _initializing;
         if (!callbackThread && !initializationThread) _closing = true;
     }
     if (callbackThread || initializationThread) {
         requestStopAcquisition();
-        logWarning(initializationThread
-            ? "Device close was deferred because an initialization operation cannot release its own device handles."
-            : "Device close was deferred because an acquisition callback cannot release its own worker resources.");
         return;
-    }
-    if (initializationPending) {
-        logInfo("Device close requested initialization cancellation and is waiting for the operation to release the SDK channel.");
     }
     {
         std::unique_lock<std::mutex> stateLock(_stateMutex);
         _initializationCondition.wait(stateLock, [this] { return !_initializing; });
-    }
-    if (initializationPending) {
-        logInfo("Device close observed initialization cancellation completion.");
     }
     stopAcquisition();
 
@@ -1376,6 +1207,7 @@ void HeliotisC4Device::close()
         _interface = nullptr;
         _device = nullptr;
         _connectedDeviceName.clear();
+        _identity = {};
         _panelMetadata.clear();
         _panelMetadataLoaded = false;
         _softwareTriggeredAcquisition = false;
@@ -1385,41 +1217,26 @@ void HeliotisC4Device::close()
         _lastAcquisitionError.clear();
         _acquisitionEndError.clear();
     }
-    const auto releaseStarted = std::chrono::steady_clock::now();
-    C4HDL_ERROR recoveryStopResult = C4HDL_ERR_SUCCESS;
-    C4HDL_ERROR deviceReleaseResult = C4HDL_ERR_SUCCESS;
-    C4HDL_ERROR interfaceReleaseResult = C4HDL_ERR_SUCCESS;
     if (deviceHandle && recoveryStopRequired) {
-        recoveryStopResult = C4Dev_stopAcquisition(deviceHandle);
-        if (recoveryStopResult == C4HDL_ERR_SUCCESS) {
-            logInfo("Close-time C4Dev_stopAcquisition recovery succeeded after the earlier stop failure.");
-        } else {
-            logWarning("Close-time C4Dev_stopAcquisition recovery failed: "
-                + operationError("C4Dev_stopAcquisition", recoveryStopResult));
+        const C4HDL_ERROR result = C4Dev_stopAcquisition(deviceHandle);
+        if (result != C4HDL_ERR_SUCCESS) {
+            log("Close-time C4Dev_stopAcquisition recovery failed: "
+                + operationError("C4Dev_stopAcquisition", result), true);
         }
     }
     if (deviceHandle) {
-        deviceReleaseResult = C4Dev_release(deviceHandle);
-        if (deviceReleaseResult != C4HDL_ERR_SUCCESS) {
-            logWarning("C4Dev_release failed while closing the device: "
-                + operationError("C4Dev_release", deviceReleaseResult));
+        const C4HDL_ERROR result = C4Dev_release(deviceHandle);
+        if (result != C4HDL_ERR_SUCCESS) {
+            log("C4Dev_release failed while closing the device: " + operationError("C4Dev_release", result), true);
         }
     }
     if (interfaceHandle) {
-        interfaceReleaseResult = C4If_release(interfaceHandle);
-        if (interfaceReleaseResult != C4HDL_ERR_SUCCESS) {
-            logWarning("C4If_release failed while closing the interface: "
-                + operationError("C4If_release", interfaceReleaseResult));
+        const C4HDL_ERROR result = C4If_release(interfaceHandle);
+        if (result != C4HDL_ERR_SUCCESS) {
+            log("C4If_release failed while closing the interface: " + operationError("C4If_release", result), true);
         }
     }
-    const auto releaseElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - releaseStarted);
     if (wasOpen) {
-        logInfo("Device connection closed [elapsedMs=" + std::to_string(releaseElapsed.count())
-            + ", recoveryStopCode=" + std::to_string(static_cast<long long>(recoveryStopResult))
-            + ", deviceReleaseCode=" + std::to_string(static_cast<long long>(deviceReleaseResult))
-            + ", interfaceReleaseCode=" + std::to_string(static_cast<long long>(interfaceReleaseResult))
-            + "].");
         dispatchConnectionStatus(false);
     }
     {
@@ -1495,7 +1312,6 @@ bool HeliotisC4Device::configureH8SurfaceExample(std::string* errorMessage,
         const std::string message = std::string("H8 reference-profile initialization was cancelled during ")
             + phase + ".";
         if (errorMessage) *errorMessage = message;
-        logWarning(message);
         return true;
     };
 
@@ -1578,14 +1394,12 @@ bool HeliotisC4Device::configureH8SurfaceExample(std::string* errorMessage,
     bool requiredConfigurationFailed = false;
     bool initializationCancelled = false;
     std::vector<std::string> requiredErrors;
-    const auto recordRequiredFailure = [this, &requiredConfigurationFailed, &requiredErrors](
+    const auto recordRequiredFailure = [&requiredConfigurationFailed, &requiredErrors](
         const char* phase,
         const std::string& detail) {
         requiredConfigurationFailed = true;
         const std::string message = std::string(phase) + ": " + detail;
         requiredErrors.push_back(message);
-        logWarning("H8 required profile group failed: " + message
-            + ". Independent initialization groups will continue.");
     };
     const auto applyRequiredGroup = [this, &cancelled, &initializationCancelled, &recordRequiredFailure](
         const auto& steps,
@@ -1617,30 +1431,18 @@ bool HeliotisC4Device::configureH8SurfaceExample(std::string* errorMessage,
             std::string optionalError;
             if (!writeFeature(step.name, step.value, &optionalError)) {
                 optionalConfigurationWarning = true;
-                logWarning(std::string("H8 optional group '") + groupName + "' stopped at "
+                log(std::string("H8 optional group '") + groupName + "' stopped at "
                     + step.name + "=" + step.value + ": "
                     + (optionalError.empty()
                         ? std::string("the device does not expose a writable control")
                         : optionalError)
-                    + ". Remaining writes in this selector-dependent group were skipped; capture can continue.");
+                    + ". Remaining writes in this selector-dependent group were skipped; capture can continue.", true);
                 return true;
             }
         }
         return true;
     };
 
-    const auto logConfigurationSnapshot = [this](const char* phase) {
-        std::scoped_lock lock(_stateMutex, _sdkMutex);
-        if (!_device) {
-            logWarning(std::string("H8 reference profile ") + phase
-                + " snapshot unavailable because the device is disconnected.");
-            return;
-        }
-        logInfo(std::string("H8 reference profile ") + phase + " snapshot: "
-            + deviceConfigurationSnapshotSummary(_device) + ".");
-    };
-
-    logInfo("Applying the complete C4Utility h8SurfSimple capture defaults to the connected H8. Components, chunks, canonical triggers, encoder, motion, processing, and illumination are initialized. Required group failures are accumulated; optional geometry and illumination failures remain warning-only.");
     applyRequiredGroup(intensityWrites, "component-intensity", true);
     if (initializationCancelled) return false;
     applyRequiredGroup(rangeWrites, "component-range", true);
@@ -1668,9 +1470,8 @@ bool HeliotisC4Device::configureH8SurfaceExample(std::string* errorMessage,
     if (!applyOptionalGroup(scan3dGeometryChunkWrites, "scan3d-geometry-chunks")) return false;
 
     if (!encoderConfigured || !motionConfigured) {
-        logWarning("H8 reference profile: StageInit was skipped because required encoder or motion defaults were not applied completely. Independent processing and optional illumination groups will continue.");
+        recordRequiredFailure("stage-init", "skipped because the encoder or motion defaults failed");
     } else {
-        logInfo("H8 reference profile: all encoder and motion defaults were verified; executing StageInit.");
         std::string stageCommandError;
         if (!executeCommand("StageInit", &stageCommandError)) {
             recordRequiredFailure("stage-init", stageCommandError.empty()
@@ -1680,7 +1481,6 @@ bool HeliotisC4Device::configureH8SurfaceExample(std::string* errorMessage,
             constexpr auto pollInterval = std::chrono::milliseconds(100);
             const auto deadline = std::chrono::steady_clock::now() + initializationTimeout;
             std::int64_t initialized = 0;
-            std::size_t pollCount = 0;
             bool stageStatusReadable = true;
             do {
                 std::this_thread::sleep_for(pollInterval);
@@ -1699,11 +1499,6 @@ bool HeliotisC4Device::configureH8SurfaceExample(std::string* errorMessage,
                 if (!stageStatusReadable) {
                     recordRequiredFailure("stage-init-status", stageStatusError);
                 }
-                ++pollCount;
-                if (pollCount == 1 || initialized != 0 || pollCount % 10 == 0) {
-                    logInfo("H8 reference profile: StageInitialized=" + std::to_string(initialized)
-                        + " (poll " + std::to_string(pollCount) + ").");
-                }
                 if (!stageStatusReadable || initialized != 0) break;
             } while (std::chrono::steady_clock::now() < deadline);
             if (stageStatusReadable && initialized == 0) {
@@ -1716,18 +1511,6 @@ bool HeliotisC4Device::configureH8SurfaceExample(std::string* errorMessage,
     if (initializationCancelled) return false;
     if (!applyOptionalGroup(lightControllerWrites, "light-controller")) return false;
     if (!applyOptionalGroup(userOutputWrites, "user-output")) return false;
-    logConfigurationSnapshot("after");
-    std::string initializedMotionConfiguration;
-    {
-        std::scoped_lock lock(_stateMutex, _sdkMutex);
-        if (!_device) {
-            if (errorMessage) *errorMessage = "Heliotis C4 device disconnected before H8 profile verification.";
-            return false;
-        }
-        initializedMotionConfiguration = deviceMotionConfigurationSummary(_device);
-    }
-    logInfo("H8 initialized encoder/motion readback: {"
-        + initializedMotionConfiguration + "}. Expected defaults: {EncoderSelector=Camera, EncoderInverter=1, ScanPosition=-1.4, ScanRange=0.5, ScanSpeed=5.0, GeneralSpeed=10.0, ScanMode=Down}.");
     TriggerConfigurationSnapshot triggerSnapshot;
     {
         std::scoped_lock lock(_stateMutex, _sdkMutex);
@@ -1737,30 +1520,17 @@ bool HeliotisC4Device::configureH8SurfaceExample(std::string* errorMessage,
         }
         triggerSnapshot = readTriggerConfigurationSnapshot(_device);
     }
-    const std::string completionSummary = "H8 reference profile completed; required Range/Reflectance, multipart identity chunks, canonical trigger routing, encoder, motion, and processing defaults were requested. "
-        "Resulting trigger configuration: "
-        + triggerConfigurationSnapshotSummary(triggerSnapshot) + ".";
-    if (requiredConfigurationFailed) {
-        logWarning(completionSummary + " One or more required groups failed; capture controls remain available for diagnosis or retry.");
-    } else if (optionalConfigurationWarning) {
-        logWarning(completionSummary + " Optional capability configuration has warnings; acquisition remains available.");
-    } else {
-        logInfo(completionSummary + " Optional Scan3d geometry and illumination capabilities are configured.");
-    }
     if (!triggerSnapshot.selectorReadable || !triggerSnapshot.restoreSucceeded) {
-        logWarning("H8 trigger configuration could not be verified after profile initialization; acquisition arm will fail closed until all selectors can be inspected and restored.");
+        log("H8 trigger configuration could not be verified after profile initialization; acquisition arm will fail "
+            "closed until all selectors can be inspected and restored.", true);
     } else {
         const internal::AcquisitionTriggerPlan triggerPlan = internal::evaluateAcquisitionTriggerPlan(
             triggerSnapshot.acquisitionStart,
             triggerSnapshot.frameStart,
             triggerSnapshot.recordingStart);
         if (!triggerPlan.valid) {
-            logWarning("H8 profile initialization completed, but the resulting trigger configuration is not armable: "
-                + triggerPlan.error);
-        } else if (!triggerPlan.warning.empty()) {
-            logWarning("H8 initialized trigger plan: " + triggerPlan.summary() + ".");
-        } else {
-            logInfo("H8 initialized trigger plan: " + triggerPlan.summary() + ".");
+            log("H8 profile initialization completed, but the resulting trigger configuration is not armable: "
+                + triggerPlan.error, true);
         }
     }
     if (requiredConfigurationFailed) {
@@ -1838,25 +1608,11 @@ bool HeliotisC4Device::initializeMotion(std::string* errorMessage)
             constexpr auto initializationTimeout = std::chrono::seconds(30);
             constexpr auto pollInterval = std::chrono::milliseconds(100);
 
-            std::string initialSnapshot;
-            {
-                std::scoped_lock lock(_stateMutex, _sdkMutex);
-                if (!_device) {
-                    if (errorMessage) *errorMessage = "Heliotis C4 device is not connected.";
-                    return false;
-                }
-                initialSnapshot = deviceConfigurationSnapshotSummary(_device);
-            }
-
-            logInfo("Stage Init operation started. Policy: log the pre-command StageInitialized state and always execute StageInit so the device StageInitMode controls reinitialization; no capture-profile, processing, illumination, user-set, or trigger values are written. Initial snapshot: "
-                + initialSnapshot + ".");
-
             const auto cancelled = [this, errorMessage](const char* phase) {
                 if (!_cancelInitializationRequested.load()) return false;
                 const std::string message = std::string("H8 motion initialization was cancelled during ")
                     + phase + ".";
                 if (errorMessage) *errorMessage = message;
-                logWarning(message);
                 return true;
             };
             const auto readInitialized = [this](
@@ -1890,20 +1646,7 @@ bool HeliotisC4Device::initializeMotion(std::string* errorMessage)
                 return true;
             };
 
-            if (cancelled("pre-command diagnostic")) return false;
             std::int64_t initialized = 0;
-            std::string preCommandStatusError;
-            if (!readInitialized(&initialized, &preCommandStatusError)) {
-                logWarning("StageInitialized pre-command diagnostic is unavailable; StageInit will still execute: "
-                    + (preCommandStatusError.empty()
-                        ? std::string("StageInitialized is unavailable")
-                        : preCommandStatusError) + ".");
-            } else {
-                logInfo("Stage Init pre-command state: StageInitialized=" + std::to_string(initialized)
-                    + ". The command will still execute so StageInitMode remains authoritative.");
-            }
-
-            const auto commandStarted = std::chrono::steady_clock::now();
             {
                 std::scoped_lock lock(_stateMutex, _sdkMutex);
                 if (!_device) {
@@ -1914,19 +1657,15 @@ bool HeliotisC4Device::initializeMotion(std::string* errorMessage)
                     if (errorMessage) *errorMessage = "H8 motion initialization was cancelled before StageInit.";
                     return false;
                 }
-                logInfo("Executing the StageInit command; the stage may move. StageInitMode from the device preset determines whether and how reinitialization occurs.");
                 if (!check(C4Dev_executeCommand(_device, "StageInit"), errorMessage)) {
                     if (errorMessage && !errorMessage->empty()) {
                         *errorMessage = "Could not start H8 StageInit: " + *errorMessage;
                     }
-                    logWarning("StageInit command failed; no capture-profile or other trigger value was changed. State: "
-                        + motionDeviceStateSummary(_device) + ".");
                     return false;
                 }
             }
 
             const auto deadline = std::chrono::steady_clock::now() + initializationTimeout;
-            std::size_t pollCount = 0;
             do {
                 std::this_thread::sleep_for(pollInterval);
                 if (cancelled("StageInit wait")) return false;
@@ -1935,36 +1674,10 @@ bool HeliotisC4Device::initializeMotion(std::string* errorMessage)
                     if (errorMessage) *errorMessage = statusError;
                     return false;
                 }
-                ++pollCount;
-                if (pollCount == 1 || initialized != 0 || pollCount % 10 == 0) {
-                    std::string pollState;
-                    {
-                        std::scoped_lock lock(_stateMutex, _sdkMutex);
-                        if (_device) pollState = motionDeviceStateSummary(_device);
-                    }
-                    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - commandStarted);
-                    logInfo("StageInit progress [poll=" + std::to_string(pollCount)
-                        + ", elapsedMs=" + std::to_string(elapsed.count())
-                        + "]: " + (pollState.empty() ? std::string("device disconnected") : pollState) + ".");
-                }
-                if (initialized != 0) {
-                    std::string finalSnapshot;
-                    {
-                        std::scoped_lock lock(_stateMutex, _sdkMutex);
-                        if (_device) finalSnapshot = deviceConfigurationSnapshotSummary(_device);
-                    }
-                    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - commandStarted);
-                    logInfo("StageInit completed successfully [elapsedMs="
-                        + std::to_string(elapsed.count()) + "]. Final snapshot: "
-                        + (finalSnapshot.empty() ? std::string("device disconnected") : finalSnapshot) + ".");
-                    return true;
-                }
+                if (initialized != 0) return true;
             } while (std::chrono::steady_clock::now() < deadline);
 
             if (errorMessage) *errorMessage = "H8 StageInit did not finish within 30 seconds.";
-            logWarning("StageInit timed out after 30 seconds.");
             return false;
         }();
     } catch (...) {
@@ -2039,8 +1752,6 @@ bool HeliotisC4Device::ensurePanelMetadataLocked(std::string* errorMessage) cons
     C4Ftr_release(featureList);
     _panelMetadata = std::move(loaded);
     _panelMetadataLoaded = true;
-    logInfo("Loaded panel metadata for " + std::to_string(_panelMetadata.size())
-        + " mapped feature(s).");
     return true;
 }
 
@@ -2070,7 +1781,7 @@ bool HeliotisC4Device::readPanelObservation(PanelObservation* output, std::strin
     const internal::HeliotisPanelAccess access(makePanelOps(_device, &_panelMetadata));
     const bool sampled = access.readObservation(output, errorMessage);
     if (output->selectorRestoreFailed) {
-        logWarning("Panel observation selector restore failed; the sample is invalid.");
+        log("Panel observation selector restore failed; the sample is invalid.", true);
     }
     return sampled;
 }
@@ -2110,15 +1821,7 @@ bool HeliotisC4Device::setPanelLightOutput(const bool desired, bool* actual, boo
     }
     if (!ensurePanelMetadataLocked(errorMessage)) return false;
     const internal::HeliotisPanelAccess access(makePanelOps(_device, &_panelMetadata));
-    const bool written = access.setLightOutput(desired, actual, actualKnown, errorMessage, selectorRestored);
-    if (!written) {
-        logWarning("Panel light write refused: "
-            + (errorMessage && !errorMessage->empty() ? *errorMessage : std::string("unknown error")));
-    } else {
-        logInfo(std::string("Panel light write completed: UserOutputValue=")
-            + (actual && *actual ? "1" : "0") + ".");
-    }
-    return written;
+    return access.setLightOutput(desired, actual, actualKnown, errorMessage, selectorRestored);
 }
 
 HeliotisC4::FeatureList HeliotisC4Device::readFeatures(std::string* errorMessage) const
@@ -2214,7 +1917,6 @@ HeliotisC4::FeatureList HeliotisC4Device::readFeatures(std::string* errorMessage
         features.push_back(std::move(descriptor));
     }
     C4Ftr_release(featureList);
-    logInfo("Read " + std::to_string(features.size()) + " available feature(s).");
     return features;
 }
 
@@ -2229,7 +1931,6 @@ bool HeliotisC4Device::writeFeature(
         return false;
     }
 
-    logInfo("Feature write requested: " + name + "=" + trimmedValue + ".");
     std::scoped_lock lock(_stateMutex, _sdkMutex);
     if (!_device) {
         if (errorMessage) *errorMessage = "Heliotis C4 device is not connected.";
@@ -2305,14 +2006,6 @@ bool HeliotisC4Device::writeFeature(
         // Access modes can change with selector state; the next panel sample reloads them.
         _panelMetadata.clear();
         _panelMetadataLoaded = false;
-        logInfo("Feature write completed: " + name + "=" + trimmedValue + ".");
-        if (name == "TriggerSelector" || name == "TriggerMode" || name == "TriggerSource") {
-            logInfo("Current trigger configuration: "
-                + triggerConfigurationSnapshotSummary(readTriggerConfigurationSnapshot(_device)) + ".");
-        }
-    } else {
-        logWarning("Feature write failed for " + name + ": "
-            + (errorMessage && !errorMessage->empty() ? *errorMessage : lastSdkError()));
     }
     return succeeded;
 }
@@ -2324,7 +2017,6 @@ bool HeliotisC4Device::executeCommand(const std::string& name, std::string* erro
         return false;
     }
 
-    logInfo("Command requested: " + name + ".");
     std::scoped_lock lock(_stateMutex, _sdkMutex);
     if (!_device) {
         if (errorMessage) *errorMessage = "Heliotis C4 device is not connected.";
@@ -2362,16 +2054,12 @@ bool HeliotisC4Device::executeCommand(const std::string& name, std::string* erro
     if (succeeded) {
         _panelMetadata.clear();
         _panelMetadataLoaded = false;
-        logInfo("Command completed: " + name + ".");
     }
-    else logWarning("Command failed for " + name + ": "
-        + (errorMessage && !errorMessage->empty() ? *errorMessage : lastSdkError()));
     return succeeded;
 }
 
 bool HeliotisC4Device::triggerSoftware(std::string* errorMessage)
 {
-    std::uint64_t acquisitionId = 0;
     {
         std::lock_guard<std::mutex> stateLock(_stateMutex);
         if (!_device) {
@@ -2386,48 +2074,39 @@ bool HeliotisC4Device::triggerSoftware(std::string* errorMessage)
             if (errorMessage) {
                 *errorMessage = "The previous acquisition did not stop cleanly. Disconnect and reconnect before software triggering.";
             }
-            logWarning("Software trigger rejected because reconnect is required after an SDK stop failure.");
             return false;
         }
         if (!_acquiring) {
             if (errorMessage) *errorMessage = "Software trigger requires an armed Heliotis acquisition.";
-            logWarning("Software trigger rejected because acquisition is not armed.");
             return false;
         }
         if (_stopAcquisitionRequested.load()) {
             if (errorMessage) *errorMessage = "Software trigger is unavailable while Heliotis acquisition is stopping.";
-            logWarning("Software trigger rejected because acquisition shutdown is already pending.");
             return false;
         }
         if (!_softwareTriggerAvailable) {
             if (errorMessage) {
                 *errorMessage = "Software trigger is unavailable because FrameStart is not configured as On/Software.";
             }
-            logWarning("Software trigger rejected because FrameStart is not On/Software.");
             return false;
         }
-        acquisitionId = _activeAcquisitionId;
     }
 
     {
         std::lock_guard<std::mutex> triggerLock(_triggerMutex);
         if (_stopAcquisitionRequested.load()) {
             if (errorMessage) *errorMessage = "Software trigger is unavailable while Heliotis acquisition is stopping.";
-            logWarning("Software trigger rejected because acquisition shutdown began before queue insertion.");
             return false;
         }
         if (_pendingSoftwareTriggers != 0 || _softwareTriggerInFlight) {
             if (errorMessage) {
                 *errorMessage = "The previous Heliotis software trigger is still waiting for its frame.";
             }
-            logWarning("Software trigger rejected because a previous trigger is still in flight.");
             return false;
         }
         ++_pendingSoftwareTriggers;
     }
     _triggerCondition.notify_one();
-    logInfo("FrameStart TriggerSoftware command queued [arm="
-        + std::to_string(acquisitionId) + "].");
     return true;
 }
 
@@ -2444,7 +2123,6 @@ bool HeliotisC4Device::startAcquisition(
     std::unique_lock<std::mutex> armLock(_acquisitionArmMutex, std::try_to_lock);
     if (!armLock.owns_lock()) {
         if (errorMessage) *errorMessage = "Another Heliotis acquisition arm request is still in progress.";
-        logWarning("Acquisition arm rejected because another arm request is still in progress.");
         return false;
     }
 
@@ -2456,13 +2134,9 @@ bool HeliotisC4Device::startAcquisition(
                 *errorMessage = "The previous Heliotis acquisition worker is still completing a callback; "
                     "retry after the inactive acquisition status is delivered.";
             }
-            logWarning("Acquisition arm rejected because the previous worker could not be joined from its own callback.");
             return false;
         }
     }
-
-    const char* modeName = mode == AcquisitionMode::SingleFrame ? "Single" : "Live";
-    logInfo(std::string("Acquisition arm requested: mode=") + modeName + ".");
 
     C4_DEVICE device = nullptr;
     bool softwareTriggered = false;
@@ -2471,7 +2145,6 @@ bool HeliotisC4Device::startAcquisition(
     bool restoreAcquisitionMode = false;
     std::string originalTriggerSelector;
     std::string originalAcquisitionMode;
-    std::string triggerDiagnosticSummary;
     std::uint64_t acquisitionId = 0;
     {
         std::scoped_lock lock(_stateMutex, _sdkMutex);
@@ -2492,32 +2165,23 @@ bool HeliotisC4Device::startAcquisition(
                 *errorMessage = "The previous Heliotis acquisition did not stop cleanly. "
                     "Disconnect and reconnect the device before re-arming.";
             }
-            logWarning("Acquisition arm blocked because the previous SDK stop failed; reconnect is required.");
             return false;
         }
 
         device = _device;
         acquisitionId = _nextAcquisitionId++;
-        const std::string existingConfiguration = deviceConfigurationSnapshotSummary(device);
-        logInfo("Acquisition pre-arm snapshot [arm=" + std::to_string(acquisitionId)
-            + ", requestedMode=" + modeName + "]: " + existingConfiguration + ".");
         const std::string chunkModeActive = readDeviceInteger(device, "ChunkModeActive");
         if (chunkModeActive != "1") {
-            logWarning("ChunkModeActive is " + chunkModeActive + " before acquisition [arm="
-                + std::to_string(acquisitionId)
-                + "]. Arming continues without changing it so the existing device preset can be tested; "
-                  "frame parsing will report any missing semantic metadata.");
+            log("ChunkModeActive is " + chunkModeActive + " before acquisition; frames may lack part types, "
+                "timestamps and geometry. Arming leaves the device preset unchanged.", true);
         }
         const TriggerConfigurationSnapshot triggerSnapshot = readTriggerConfigurationSnapshot(device);
         originalTriggerSelector = triggerSnapshot.selectedSelector;
-        triggerDiagnosticSummary = triggerConfigurationSnapshotSummary(triggerSnapshot);
-        logInfo("Acquisition trigger snapshot: " + triggerDiagnosticSummary + ".");
         if (!triggerSnapshot.selectorReadable) {
             if (errorMessage) {
                 *errorMessage = "Could not inspect the Heliotis TriggerSelector before acquisition: "
                     + triggerConfigurationSnapshotSummary(triggerSnapshot);
             }
-            logWarning("Acquisition arm blocked because TriggerSelector is unavailable.");
             return false;
         }
         if (!triggerSnapshot.restoreSucceeded) {
@@ -2525,8 +2189,6 @@ bool HeliotisC4Device::startAcquisition(
                 *errorMessage = "Could not restore the Heliotis TriggerSelector after diagnostic inspection: "
                     + triggerSnapshot.restoreError;
             }
-            logWarning("Acquisition arm blocked because trigger selector restoration failed: "
-                + triggerSnapshot.restoreError);
             return false;
         }
         const internal::AcquisitionTriggerPlan triggerPlan = internal::evaluateAcquisitionTriggerPlan(
@@ -2535,34 +2197,17 @@ bool HeliotisC4Device::startAcquisition(
             triggerSnapshot.recordingStart);
         if (!triggerPlan.valid) {
             if (errorMessage) *errorMessage = triggerPlan.error;
-            logWarning("Acquisition arm blocked by trigger policy: " + triggerPlan.error
-                + " snapshot=" + triggerDiagnosticSummary + ".");
             return false;
-        }
-        if (!triggerPlan.warning.empty()) {
-            logInfo("Acquisition trigger plan note: " + triggerPlan.warning);
         }
         softwareTriggerAvailable = triggerPlan.usesHostSoftwareTrigger();
         softwareTriggered = softwareTriggerAvailable;
-        const std::string workerMode = softwareTriggered
-            ? "software-trigger-then-buffer"
-            : "buffer-poll";
-        logInfo("Acquisition trigger plan: " + triggerPlan.summary()
-            + ", workerMode=" + workerMode
-            + ".");
         if (softwareTriggerAvailable) {
             std::string triggerValidationError;
-            std::string frameStartControlSummary;
-            if (!validateFrameStartSoftwareTrigger(
-                    device, &frameStartControlSummary, &triggerValidationError)) {
+            if (!validateFrameStartSoftwareTrigger(device, &triggerValidationError)) {
                 if (errorMessage) *errorMessage = "TriggerSoftware is unavailable for FrameStart: "
                     + triggerValidationError;
-                logWarning("FrameStart software trigger validation failed: " + triggerValidationError
-                    + " controls={" + frameStartControlSummary + "}.");
                 return false;
             }
-            triggerDiagnosticSummary += ", FrameStartControls={" + frameStartControlSummary + "}";
-            logInfo("FrameStart software trigger controls: " + frameStartControlSummary + ".");
         }
         std::string acquisitionModeError;
         if (!readDeviceEnumerationValue(
@@ -2576,33 +2221,8 @@ bool HeliotisC4Device::startAcquisition(
         // Single is a host completion policy: stop after the first copied buffer.
         const std::string requestedAcquisitionMode = "Continuous";
         restoreAcquisitionMode = originalAcquisitionMode != requestedAcquisitionMode;
-        logInfo("AcquisitionMode policy [arm=" + std::to_string(acquisitionId)
-            + "]: original=" + originalAcquisitionMode
-            + ", deviceRequested=" + requestedAcquisitionMode
-            + ", hostCompletion=" + (mode == AcquisitionMode::SingleFrame
-                ? std::string("first-buffer")
-                : std::string("explicit-stop"))
-            + ", changed=" + (restoreAcquisitionMode ? "true" : "false") + ".");
-        // h8SurfSimple uses four C4Utility-managed receive slots. The
-        // acquisition worker creates that transport queue on the same thread
-        // that later issues triggers, receives buffers, and stops the SDK.
-        std::int64_t payloadSize = 0;
-        if (C4Dev_readInteger(device, "PayloadSize", &payloadSize) == C4HDL_ERR_SUCCESS) {
-            logInfo("H8 acquisition payload size=" + std::to_string(payloadSize) + " byte(s).");
-        } else {
-            logInfo("H8 acquisition payload size is not exposed by this device configuration.");
-        }
-        logInfo("Acquisition device state before start [arm=" + std::to_string(acquisitionId)
-            + "]: " + acquisitionDeviceStateSummary(device) + ".");
-        logInfo("Surface recording plan before start [arm=" + std::to_string(acquisitionId)
-            + "]: " + surfaceRecordingPlanSummary(device) + ".");
         if (softwareTriggered) {
             restoreTriggerSelector = originalTriggerSelector != "FrameStart";
-            logInfo("TriggerSelector will be pinned to FrameStart by the SDK lifecycle worker [arm="
-                + std::to_string(acquisitionId)
-                + ", original=" + originalTriggerSelector
-                + ", restoreAfterStop=" + (restoreTriggerSelector ? "true" : "false")
-                + "].");
         }
         _stopAcquisitionRequested.store(false);
         {
@@ -2615,6 +2235,7 @@ bool HeliotisC4Device::startAcquisition(
         _acquiring = false;
         _acquisitionWorkerInstalling = true;
         _activeAcquisitionId = 0;
+        _deviceLost = false;
         _lastAcquisitionError.clear();
         _acquisitionEndError.clear();
     }
@@ -2633,7 +2254,6 @@ bool HeliotisC4Device::startAcquisition(
             device,
             mode,
             softwareTriggered,
-            std::move(triggerDiagnosticSummary),
             acquisitionId,
             originalTriggerSelector,
             restoreTriggerSelector,
@@ -2716,10 +2336,6 @@ bool HeliotisC4Device::startAcquisition(
         _acquisitionWorkerReleased = true;
     }
     _acquisitionStartCondition.notify_all();
-    logInfo(std::string("Acquisition arm dispatch completed [arm=") + std::to_string(acquisitionId)
-        + "]: mode=" + modeName
-        + ", sdkLifecycleOwner=single-worker-thread"
-        + ", active=" + (isAcquiring() ? "true" : "false") + ".");
     return true;
 }
 
@@ -2761,7 +2377,6 @@ bool HeliotisC4Device::stopAcquisition(std::string* errorMessage)
     }
     if (callbackThread) {
         requestStopAcquisition();
-        logInfo("Synchronous stop was converted to a non-blocking request inside an acquisition callback.");
         if (errorMessage != nullptr) errorMessage->clear();
         return true;
     }
@@ -2807,7 +2422,6 @@ bool HeliotisC4Device::stopAcquisition(std::string* errorMessage)
         return true;
     }
     if (worker.joinable()) {
-        logInfo("Waiting for the acquisition worker to complete synchronous teardown.");
         worker.join();
     }
 
@@ -2833,6 +2447,25 @@ bool HeliotisC4Device::isSoftwareTriggerAvailable() const
     return _acquiring && _softwareTriggerAvailable;
 }
 
+DeviceIdentity HeliotisC4Device::identity() const
+{
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    return _identity;
+}
+
+bool HeliotisC4Device::isDeviceLost() const
+{
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    return _deviceLost;
+}
+
+bool HeliotisC4Device::answers() const
+{
+    std::scoped_lock lock(_stateMutex, _sdkMutex);
+    if (!_device || _closing || _initializing || _acquiring || _acquisitionWorkerInstalling) return true;
+    return deviceAnswers(_device);
+}
+
 bool HeliotisC4Device::requiresReconnect() const
 {
     std::lock_guard<std::mutex> lock(_stateMutex);
@@ -2847,7 +2480,6 @@ std::string HeliotisC4Device::lastAcquisitionError() const
 
 bool HeliotisC4Device::copyFrame(
     const C4_BUFFER buffer,
-    const bool detailedDiagnostics,
     Frame* frame,
     std::string* errorMessage) const
 {
@@ -2874,22 +2506,6 @@ bool HeliotisC4Device::copyFrame(
         copied.anomalies.note(Reason::InvalidLayout, HeliotisRangeRejection::noPart, partCountValue, 0U, 0U,
             static_cast<std::uint64_t>(partCount),
             chunkPartCount > 0 ? static_cast<std::uint64_t>(chunkPartCount) : 0U);
-        if (detailedDiagnostics) {
-            logWarning("C4Utility multipart count mismatch: ChunkPartCount="
-                + std::to_string(chunkPartCount) + ", C4Buf_getNumParts="
-                + std::to_string(partCount)
-                + "; continuing with authoritative C4Buf_getNumParts.");
-        }
-    }
-    if (detailedDiagnostics) {
-        if (chunkPartCountResult == C4HDL_ERR_SUCCESS) {
-            logInfo("C4Utility multipart count: C4Buf_getNumParts=" + std::to_string(partCount)
-                + ", ChunkPartCount=" + std::to_string(chunkPartCount) + ".");
-        } else {
-            logWarning("ChunkPartCount metadata is unavailable; using authoritative C4Buf_getNumParts="
-                + std::to_string(partCount) + ". Detail: "
-                + operationError("C4Buf_readInteger(ChunkPartCount)", chunkPartCountResult) + ".");
-        }
     }
 
     // h8SurfSimple requires only multipart identity chunks.  Geometry chunks
@@ -2899,12 +2515,12 @@ bool HeliotisC4Device::copyFrame(
     std::string scan3dGeometryError;
     const bool hasScan3dGeometry = readScan3dGeometry(
         buffer, &scan3dGeometry, &scan3dGeometryError);
-    if (!hasScan3dGeometry && detailedDiagnostics) {
-        logWarning("C4Utility frame has no complete Scan3d geometry metadata: "
+    if (!hasScan3dGeometry) {
+        log("C4Utility frame has no complete Scan3d geometry metadata: "
             + (scan3dGeometryError.empty()
                 ? std::string("the optional geometry chunks are unavailable")
                 : scan3dGeometryError)
-            + ". Range capture remains valid, but physical grid reconstruction is unavailable.");
+            + ". Range capture remains valid, but physical grid reconstruction is unavailable.", true);
     }
 
     std::int64_t chunkFrameId = 0;
@@ -2928,10 +2544,6 @@ bool HeliotisC4Device::copyFrame(
         const C4HDL_ERROR partSelectorResult = C4Buf_writeInteger(buffer, "ChunkPartSelector", partIndex);
         if (partSelectorResult != C4HDL_ERR_SUCCESS) {
             const std::string detail = operationError("C4Buf_writeInteger(ChunkPartSelector)", partSelectorResult);
-            if (detailedDiagnostics) {
-                logWarning("Skipping C4Utility buffer part [index=" + std::to_string(partIndex)
-                    + "] because it could not be selected: " + detail);
-            }
             absent(detail);
             continue;
         }
@@ -2942,22 +2554,12 @@ bool HeliotisC4Device::copyFrame(
             },
             &metadataError);
         const bool hasPartType = metadataError.empty() && !partName.empty();
-        if (!hasPartType && detailedDiagnostics) {
-            logWarning("C4Utility buffer part [index=" + std::to_string(partIndex)
-                + "] has no usable ChunkPartType; preserving raw samples as Unknown."
-                + (metadataError.empty() ? std::string() : " Detail: " + metadataError));
-        }
         FramePartKind partKind = hasPartType
             ? framePartKind(partName)
             : FramePartKind::Unknown;
-        if (hasPartType && partKind == FramePartKind::Unknown && detailedDiagnostics) {
-            logWarning("Preserving unsupported C4Utility chunk part [index="
-                + std::to_string(partIndex) + ", type=" + partName + "] as Unknown.");
-        }
 
         std::int64_t pixelFormat = 0;
         std::string pixelFormatName;
-        std::string pixelFormatDiagnostic;
         bool sampleStorageKnown = false;
         SampleStorage sampleStorage = SampleStorage::Uint16;
         const C4HDL_ERROR pixelFormatResult = C4Buf_getPartPixelformat(
@@ -2969,30 +2571,18 @@ bool HeliotisC4Device::copyFrame(
                     return C4Buf_getPixelformatName(buffer, pixelFormat, text, size);
                 },
                 &pixelFormatError);
-            if (!pixelFormatError.empty() || pixelFormatName.empty()) {
-                pixelFormatDiagnostic = pixelFormatError.empty()
-                    ? "C4Utility returned an empty pixel-format name."
-                    : pixelFormatError;
-            } else if (usesFloatingPointSamples(pixelFormatName)) {
-                sampleStorage = SampleStorage::Float64;
-                sampleStorageKnown = true;
-            } else if (sourceBitsPerSample(pixelFormatName) != 0
-                       || lowerCase(pixelFormatName).find("mono") != std::string::npos
-                       || lowerCase(pixelFormatName).find("uint") != std::string::npos
-                       || lowerCase(pixelFormatName).find("int") != std::string::npos) {
-                sampleStorage = SampleStorage::Uint16;
-                sampleStorageKnown = true;
-            } else {
-                pixelFormatDiagnostic = "C4Utility returned an unsupported pixel-format name: "
-                    + pixelFormatName + ".";
+            if (pixelFormatError.empty() && !pixelFormatName.empty()) {
+                if (usesFloatingPointSamples(pixelFormatName)) {
+                    sampleStorage = SampleStorage::Float64;
+                    sampleStorageKnown = true;
+                } else if (sourceBitsPerSample(pixelFormatName) != 0
+                           || lowerCase(pixelFormatName).find("mono") != std::string::npos
+                           || lowerCase(pixelFormatName).find("uint") != std::string::npos
+                           || lowerCase(pixelFormatName).find("int") != std::string::npos) {
+                    sampleStorage = SampleStorage::Uint16;
+                    sampleStorageKnown = true;
+                }
             }
-        } else {
-            pixelFormatDiagnostic = operationError("C4Buf_getPartPixelformat", pixelFormatResult);
-        }
-        if (!sampleStorageKnown && detailedDiagnostics) {
-            logWarning("C4Utility buffer part [index=" + std::to_string(partIndex)
-                + "] has no reliable pixel-format metadata; probing both typed data getters."
-                + (pixelFormatDiagnostic.empty() ? std::string() : " Detail: " + pixelFormatDiagnostic));
         }
 
         std::vector<std::int64_t> dimensions;
@@ -3039,10 +2629,6 @@ bool HeliotisC4Device::copyFrame(
                 const std::string detail = "neither typed data getter supplied a size."
                     + (uint16Diagnostic.empty() ? std::string() : " Uint16: " + uint16Diagnostic)
                     + (floatDiagnostic.empty() ? std::string() : " Float: " + floatDiagnostic);
-                if (detailedDiagnostics) {
-                    logWarning("Skipping C4Utility buffer part [index=" + std::to_string(partIndex)
-                        + "] because it holds no readable data: " + detail);
-                }
                 absent(detail);
                 continue;
             }
@@ -3077,19 +2663,10 @@ bool HeliotisC4Device::copyFrame(
                         &sizeDiagnostic);
             }
             if (!reported) {
-                if (detailedDiagnostics) {
-                    logWarning("Skipping C4Utility buffer part [index=" + std::to_string(partIndex)
-                        + "] because it holds no readable data."
-                        + (dimensionDiagnostic.empty() ? std::string() : " Dimensions: " + dimensionDiagnostic)
-                        + (sizeDiagnostic.empty() ? std::string() : " Data: " + sizeDiagnostic));
-                }
                 absent(sizeDiagnostic.empty() ? dimensionDiagnostic : sizeDiagnostic);
                 continue;
             }
             offerBytes = *reported;
-        } else if (!dimensionDiagnostic.empty() && detailedDiagnostics) {
-            logWarning("C4Utility buffer part [index=" + std::to_string(partIndex)
-                + "] dimension metadata was accepted with warning: " + dimensionDiagnostic);
         }
 
         double fixedPointScale = 1.0;
@@ -3097,15 +2674,9 @@ bool HeliotisC4Device::copyFrame(
             && C4Buf_readFloat(buffer, "ChunkPartFixpointScaling", &fixedPointScale) == C4HDL_ERR_SUCCESS) {
             if (!std::isfinite(fixedPointScale)) {
                 if (partKind == FramePartKind::Range) {
-                    if (detailedDiagnostics) {
-                        logWarning("Preserving typed Range part [index=" + std::to_string(partIndex)
-                            + "] as an uncalibrated raw preview because ChunkPartFixpointScaling is not finite.");
-                    }
+                    log("Preserving typed Range part [index=" + std::to_string(partIndex)
+                        + "] as an uncalibrated raw preview because ChunkPartFixpointScaling is not finite.", true);
                     partKind = FramePartKind::Unknown;
-                }
-                else if (detailedDiagnostics) {
-                    logWarning("Ignoring non-finite ChunkPartFixpointScaling for raw/non-Range part [index="
-                        + std::to_string(partIndex) + "]; using scale 1.0.");
                 }
                 fixedPointScale = 1.0;
             }
@@ -3131,10 +2702,6 @@ bool HeliotisC4Device::copyFrame(
                 },
                 &words, &reportedBeyondBuffer, &copyDiagnostic);
         if (!deliveredBytes) {
-            if (detailedDiagnostics) {
-                logWarning("Skipping C4Utility buffer part [index=" + std::to_string(partIndex)
-                    + "] because its samples could not be copied: " + copyDiagnostic);
-            }
             absent(copyDiagnostic);
             continue;
         }
@@ -3154,11 +2721,6 @@ bool HeliotisC4Device::copyFrame(
             fixedPointScale = 1.0;
             copied.anomalies.note(Reason::UnsupportedFormat, ordinal, partCountValue,
                 shape.width, shape.height, *deliveredBytes, requiredBytes);
-            if (detailedDiagnostics) {
-                logWarning("C4Utility buffer part [index=" + std::to_string(partIndex) + "] returned "
-                    + std::to_string(*deliveredBytes) + " byte(s), not a whole number of "
-                    + std::to_string(sampleSize) + "-byte samples; publishing them as raw Mono8 bytes.");
-            }
         } else {
             if (sampleStorage == SampleStorage::Float64) {
                 doubles.resize(static_cast<std::size_t>(whole.samples));
@@ -3174,19 +2736,6 @@ bool HeliotisC4Device::copyFrame(
             if (shapeReason != Reason::None) {
                 copied.anomalies.note(shapeReason, ordinal, partCountValue, shape.width, shape.height,
                     *deliveredBytes, requiredBytes);
-                if (detailedDiagnostics) {
-                    logWarning("C4Utility buffer part [index=" + std::to_string(partIndex)
-                        + "] delivered " + std::to_string(whole.samples) + " sample(s) for the declared "
-                        + (usableDimensions ? std::to_string(declaredSamples) : std::string("(unusable)"))
-                        + "; publishing it at "
-                        + std::to_string(shape.width) + "x" + std::to_string(shape.height)
-                        + (shape.outcome == partfit::ShapeOutcome::Truncated
-                            ? " with the missing samples zero-filled."
-                            : shape.outcome == partfit::ShapeOutcome::Excess
-                                ? " and ignoring the excess."
-                                : " as a one-row raw preview.")
-                        + (dimensionDiagnostic.empty() ? std::string() : " Detail: " + dimensionDiagnostic));
-                }
             } else if (formatFitted) {
                 copied.anomalies.note(Reason::UnsupportedFormat, ordinal, partCountValue,
                     shape.width, shape.height, *deliveredBytes, requiredBytes);
@@ -3196,11 +2745,6 @@ bool HeliotisC4Device::copyFrame(
             // The SDK claimed more bytes than the buffer offered; only the offered bytes are read.
             copied.anomalies.note(Reason::TruncatedData, ordinal, partCountValue, shape.width, shape.height,
                 *deliveredBytes, reportedBeyondBuffer);
-            if (detailedDiagnostics) {
-                logWarning("C4Utility buffer part [index=" + std::to_string(partIndex) + "] reported "
-                    + std::to_string(reportedBeyondBuffer) + " byte(s), more than the "
-                    + std::to_string(*deliveredBytes) + " offered; only the offered bytes are used.");
-            }
         }
         part.kind = partKind;
         part.name = partName;
@@ -3231,7 +2775,6 @@ void HeliotisC4Device::acquisitionLoop(
     const C4_DEVICE device,
     const AcquisitionMode mode,
     const bool softwareTriggered,
-    std::string triggerDiagnosticSummary,
     const std::uint64_t acquisitionId,
     std::string originalTriggerSelector,
     const bool restoreTriggerSelector,
@@ -3240,33 +2783,20 @@ void HeliotisC4Device::acquisitionLoop(
     FrameCallback frameCallback)
 {
     constexpr std::int64_t bufferCount = 4;
-    std::ostringstream workerThreadStream;
-    workerThreadStream << std::this_thread::get_id();
-    const std::string workerThreadId = workerThreadStream.str();
     {
         std::lock_guard<std::mutex> stateLock(_stateMutex);
         _acquisitionWorkerThreadId = std::this_thread::get_id();
     }
-    logInfo("Acquisition SDK lifecycle worker entered [arm="
-        + std::to_string(acquisitionId)
-        + ", threadId=" + workerThreadId
-        + ", owns=C4Dev_startAcquisition|TriggerSoftware|getBuffer|C4Dev_stopAcquisition].");
 
     bool sdkStartSucceeded = false;
     std::string sdkStartError;
-    std::chrono::milliseconds sdkStartElapsed{};
-    bool acquisitionModeApplyAttempted = false;
     bool triggerSelectorApplyAttempted = false;
-    bool sdkStartAttempted = false;
-    std::string setupFailureStage;
     {
         std::lock_guard<std::mutex> lock(_sdkMutex);
         if (restoreAcquisitionMode) {
-            acquisitionModeApplyAttempted = true;
             std::string modeApplyError;
             if (!writeAndVerifyEnumeration(
                     device, "AcquisitionMode", "Continuous", &modeApplyError)) {
-                setupFailureStage = "AcquisitionMode";
                 sdkStartError = "AcquisitionMode=Continuous apply failed: " + modeApplyError;
             }
         }
@@ -3275,42 +2805,17 @@ void HeliotisC4Device::acquisitionLoop(
             std::string selectorApplyError;
             if (!writeAndVerifyEnumeration(
                     device, "TriggerSelector", "FrameStart", &selectorApplyError)) {
-                setupFailureStage = "TriggerSelector";
                 sdkStartError = "TriggerSelector=FrameStart apply failed: " + selectorApplyError;
-            } else {
-                logInfo("TriggerSelector pinned to FrameStart by the SDK lifecycle worker [arm="
-                    + std::to_string(acquisitionId)
-                    + ", threadId=" + workerThreadId
-                    + ", sameThreadAsSdkStart=true, original=" + originalTriggerSelector
-                    + ", restoreAfterStop=" + (restoreTriggerSelector ? "true" : "false")
-                    + "].");
             }
         }
         if (sdkStartError.empty()) {
-            logInfo("Worker-owned acquisition configuration applied [arm="
-                + std::to_string(acquisitionId)
-                + ", threadId=" + workerThreadId
-                + ", AcquisitionMode=" + readDeviceEnumeration(device, "AcquisitionMode")
-                + ", TriggerSelector=" + readDeviceEnumeration(device, "TriggerSelector")
-                + "].");
-            logInfo("Calling worker-owned C4Dev_startAcquisition [arm="
-                + std::to_string(acquisitionId)
-                + ", threadId=" + workerThreadId
-                + ", buffers=" + std::to_string(bufferCount)
-                + ", triggerState=" + triggerDiagnosticSummary + "].");
-            sdkStartAttempted = true;
-            const auto sdkStartStarted = std::chrono::steady_clock::now();
             const C4HDL_ERROR startResult = C4Dev_startAcquisition(device, bufferCount);
-            sdkStartElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - sdkStartStarted);
             sdkStartSucceeded = startResult == C4HDL_ERR_SUCCESS;
             if (!sdkStartSucceeded) {
-                setupFailureStage = "C4Dev_startAcquisition";
                 sdkStartError = operationError("C4Dev_startAcquisition", startResult);
             }
         }
         if (!sdkStartSucceeded) {
-            const std::string startFailureState = acquisitionDeviceStateSummary(device);
             if (triggerSelectorApplyAttempted && restoreTriggerSelector) {
                 std::string restoreError;
                 if (!writeAndVerifyEnumeration(
@@ -3318,21 +2823,13 @@ void HeliotisC4Device::acquisitionLoop(
                     sdkStartError += "; TriggerSelector rollback failed: " + restoreError;
                 }
             }
-            if (acquisitionModeApplyAttempted && restoreAcquisitionMode) {
+            if (restoreAcquisitionMode) {
                 std::string restoreError;
                 if (!writeAndVerifyEnumeration(
                         device, "AcquisitionMode", originalAcquisitionMode, &restoreError)) {
                     sdkStartError += "; AcquisitionMode rollback failed: " + restoreError;
                 }
             }
-            logWarning("Worker-owned acquisition setup failed [arm="
-                + std::to_string(acquisitionId)
-                + ", threadId=" + workerThreadId
-                + ", stage=" + setupFailureStage
-                + ", sdkStartAttempted=" + (sdkStartAttempted ? "true" : "false")
-                + ", elapsedMs=" + std::to_string(sdkStartElapsed.count())
-                + "]: " + sdkStartError
-                + ". Device state: " + startFailureState + ".");
         }
     }
     {
@@ -3348,11 +2845,6 @@ void HeliotisC4Device::acquisitionLoop(
         return;
     }
 
-    logInfo("Worker-owned C4Dev_startAcquisition succeeded [arm="
-        + std::to_string(acquisitionId)
-        + ", threadId=" + workerThreadId
-        + ", elapsedMs=" + std::to_string(sdkStartElapsed.count())
-        + "]. The same worker now owns trigger, buffer, and stop calls; no feature access occurs after SDK start and before a queued software command.");
     {
         std::unique_lock<std::mutex> startLock(_acquisitionStartMutex);
         _acquisitionStartCondition.wait(startLock, [this] {
@@ -3362,20 +2854,26 @@ void HeliotisC4Device::acquisitionLoop(
     // C4Dev_getBuffer takes milliseconds. The vendor H8 surface sequence calls
     // TriggerSoftware and immediately enters one uninterrupted ten-second wait.
     // No feature access or logging may split those two SDK calls. Automatic and
-    // external paths retain short polls for responsive cancellation.
+    // external paths retain short polls for responsive cancellation. The library
+    // has no call that ends a wait, so a stop during the software wait lasts as
+    // long as that wait.
     constexpr auto bufferTimeout = std::chrono::seconds(10);
     constexpr auto bufferPollTimeout = std::chrono::milliseconds(100);
-    std::size_t timeoutCount = 0;
     std::size_t receivedFrameCount = 0;
-    logInfo(std::string("Acquisition worker started [arm=") + std::to_string(acquisitionId)
-        + ", threadId=" + workerThreadId
-        + ", sdkLifecycleOwner=single-worker-thread"
-        + "]: mode="
-        + (mode == AcquisitionMode::SingleFrame ? "Single" : "Live")
-        + (softwareTriggered
-            ? ", FrameStart source=Software; each request executes the vendor C sample's direct TriggerSoftware-to-getBuffer hot path while the selector remains pinned and no post-start feature access occurs."
-            : ", device trigger configuration preserved.")
-        + " triggerState=" + triggerDiagnosticSummary + ".");
+    bool waitingLogged = false;
+    bool lost = false;
+    // A software request ends by itself after its one wait. Only the other routes can
+    // poll for ever, so only they ask whether the device is still there.
+    using Watch = internal::ConnectionWatch;
+    std::optional<Watch> watch;
+    if (!softwareTriggered) {
+        watch.emplace(
+            [this, device] {
+                std::lock_guard<std::mutex> lock(_sdkMutex);
+                return deviceAnswers(device);
+            },
+            Watch::Clock::now());
+    }
     while (!_stopAcquisitionRequested.load()) {
         bool executeSoftwareTrigger = softwareTriggered;
         if (softwareTriggered) {
@@ -3392,46 +2890,17 @@ void HeliotisC4Device::acquisitionLoop(
         Frame frame;
         std::string error;
         C4HDL_ERROR result = C4HDL_ERR_ERROR;
-        std::chrono::milliseconds bufferWait{};
-        std::chrono::milliseconds copyElapsed{};
         auto logicalWaitStarted = std::chrono::steady_clock::now();
         const auto sdkBufferWaitTimeout = softwareTriggered
             ? std::chrono::duration_cast<std::chrono::milliseconds>(bufferTimeout)
             : bufferPollTimeout;
-        bool bufferWaitPolicyLogged = false;
         bool triggerIssued = !executeSoftwareTrigger;
-        std::string terminalDeviceState;
-        std::string terminalTriggerState;
-        std::string terminalStallDiagnosis;
         while (!_stopAcquisitionRequested.load()) {
             const auto pollStarted = std::chrono::steady_clock::now();
             error.clear();
             result = C4HDL_ERR_SUCCESS;
-            C4HDL_ERROR triggerResult = C4HDL_ERR_SUCCESS;
             C4HDL_ERROR getBufferResult = C4HDL_ERR_SUCCESS;
-            std::chrono::milliseconds sdkSequenceElapsed{};
-            bool triggerAttempted = false;
-            bool getBufferAttempted = false;
             bool getBufferFailed = false;
-            if (!bufferWaitPolicyLogged) {
-                logInfo("Entering C4Utility receive path [arm=" + std::to_string(acquisitionId)
-                    + ", threadId=" + workerThreadId
-                    + ", sameThreadAsSdkStart=true"
-                    + ", timeoutMs=" + std::to_string(sdkBufferWaitTimeout.count())
-                    + ", policy=" + (softwareTriggered
-                        ? std::string("vendor-direct-TriggerSoftware-getBuffer")
-                        : std::string("responsive-automatic-or-external-poll")) + "].");
-                bufferWaitPolicyLogged = true;
-            }
-            if (!triggerIssued) {
-                logInfo("Acquisition worker will execute queued TriggerSoftware with the pre-start FrameStart selector unchanged [arm="
-                    + std::to_string(acquisitionId)
-                    + ", threadId=" + workerThreadId
-                    + ", sameThreadAsSdkStart=true"
-                    + ", selectorWriteBetweenStartAndCommand=none"
-                    + ", featureAccessBetweenStartAndCommand=none"
-                    + ", featureAccessBetweenCommandAndBuffer=none].");
-            }
             {
                 std::lock_guard<std::mutex> lock(_sdkMutex);
                 if (_stopAcquisitionRequested.load()) {
@@ -3443,9 +2912,8 @@ void HeliotisC4Device::acquisitionLoop(
                     // TriggerSelector was pinned before SDK start, so execute
                     // the command without another selector write and enter
                     // getBuffer immediately afterward.
-                    triggerAttempted = true;
                     triggerIssued = true;
-                    triggerResult = C4Dev_executeCommand(device, "TriggerSoftware");
+                    const C4HDL_ERROR triggerResult = C4Dev_executeCommand(device, "TriggerSoftware");
                     if (triggerResult != C4HDL_ERR_SUCCESS) {
                         result = triggerResult;
                         error = operationError("C4Dev_executeCommand(TriggerSoftware)", triggerResult);
@@ -3455,37 +2923,22 @@ void HeliotisC4Device::acquisitionLoop(
                     // Keep this call immediately after TriggerSoftware. In
                     // particular, do not add feature reads, selector writes, or
                     // logging between these two SDK operations.
-                    getBufferAttempted = true;
-                    const auto sdkSequenceStarted = triggerAttempted
-                        ? logicalWaitStarted
-                        : std::chrono::steady_clock::now();
                     getBufferResult = C4Dev_getBuffer(device, &buffer, sdkBufferWaitTimeout.count());
-                    sdkSequenceElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - sdkSequenceStarted);
                     result = getBufferResult;
                     getBufferFailed = getBufferResult != C4HDL_ERR_SUCCESS;
                     if (getBufferFailed) {
                         error = operationError("C4Dev_getBuffer", getBufferResult);
                     }
-                } else if (triggerAttempted) {
-                    sdkSequenceElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - logicalWaitStarted);
                 }
                 if (result == C4HDL_ERR_SUCCESS) {
                     bool copied = false;
-                    const bool detailedDiagnostics = mode == AcquisitionMode::SingleFrame
-                        || receivedFrameCount < 3
-                        || (receivedFrameCount + 1) % 100 == 0;
-                    const auto copyStarted = std::chrono::steady_clock::now();
                     try {
-                        copied = copyFrame(buffer, detailedDiagnostics, &frame, &error);
+                        copied = copyFrame(buffer, &frame, &error);
                     } catch (const std::exception& exception) {
                         error = exception.what();
                     } catch (...) {
                         error = "An unknown exception occurred while copying a C4Utility buffer.";
                     }
-                    copyElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - copyStarted);
                     const C4HDL_ERROR releaseResult = C4Buf_release(buffer);
                     buffer = nullptr;
                     if (!copied && error.empty()) error = "C4Utility could not copy an acquisition buffer.";
@@ -3498,73 +2951,40 @@ void HeliotisC4Device::acquisitionLoop(
                 }
             }
 
-            bufferWait = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - logicalWaitStarted);
-            if (triggerAttempted) {
-                logInfo("TriggerSoftware/getBuffer hot path completed [arm="
-                    + std::to_string(acquisitionId)
-                    + ", threadId=" + workerThreadId
-                    + ", sameThreadAsSdkStart=true"
-                    + ", selectorWriteBetweenStartAndCommand=none"
-                    + ", triggerCalled=" + (triggerAttempted ? "true" : "false")
-                    + ", triggerSdkCode=" + (triggerAttempted
-                        ? std::to_string(static_cast<long long>(triggerResult))
-                        : std::string("not-called"))
-                    + ", getBufferCalled=" + (getBufferAttempted ? "true" : "false")
-                    + ", getBufferSdkCode=" + (getBufferAttempted
-                        ? std::to_string(static_cast<long long>(getBufferResult))
-                        : std::string("not-called"))
-                    + ", sdkSequenceElapsedMs=" + std::to_string(sdkSequenceElapsed.count())
-                    + ", totalElapsedMsIncludingCopy=" + std::to_string(bufferWait.count())
-                    + ", interveningFeatureAccess=none].");
-            }
             if (result == C4HDL_ERR_SUCCESS) break;
             if (_stopAcquisitionRequested.load()) break;
 
-            const auto pollWait = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - pollStarted);
+            const auto now = std::chrono::steady_clock::now();
+            const auto pollWait = std::chrono::duration_cast<std::chrono::milliseconds>(now - pollStarted);
             // Only a failed getBuffer wait may be treated as a timeout. Copy,
             // metadata, release, and software-command failures must terminate
             // with their real error even when they took longer than one poll.
             if (getBufferFailed
                 && isLikelyTimeoutError(error, getBufferResult, pollWait, sdkBufferWaitTimeout)) {
                 if (softwareTriggered) {
-                    ++timeoutCount;
-                    const std::string sdkTimeoutError = error;
+                    std::string diagnosis;
                     {
                         // The vendor wait has already completed. Diagnostics are
                         // safe here because this logical request is now terminal.
                         std::lock_guard<std::mutex> lock(_sdkMutex);
-                        terminalDeviceState = acquisitionDeviceStateSummary(device);
-                        terminalTriggerState = triggerConfigurationSnapshotSummary(
-                            readTriggerConfigurationSnapshot(device));
-                        terminalStallDiagnosis = acquisitionStallDiagnosis(device);
+                        diagnosis = acquisitionStallDiagnosis(device);
                     }
+                    log("Software-triggered frame timed out: " + diagnosis + ".", true);
                     error = "TriggerSoftware succeeded, but C4Dev_getBuffer timed out after "
                         + std::to_string(sdkBufferWaitTimeout.count())
                         + " ms; this acquisition is being stopped so the completed request cannot block the next arm. "
-                        + sdkTimeoutError;
-                    logWarning("Software-triggered frame timed out [arm="
-                        + std::to_string(acquisitionId)
-                        + ", logicalWaitMs=" + std::to_string(bufferWait.count())
-                        + ", armTriggerState=" + triggerDiagnosticSummary
-                        + ", currentTriggerState=" + terminalTriggerState
-                        + ", stallDiagnosis=" + terminalStallDiagnosis
-                        + ", deviceState=" + terminalDeviceState + "].");
+                        + error;
                     break;
                 }
-                if (bufferWait >= bufferTimeout) {
-                    ++timeoutCount;
-                    if (timeoutCount <= 3 || timeoutCount % 20 == 0) {
-                        logInfo("Acquisition is armed but waiting for a frame/trigger [arm="
-                            + std::to_string(acquisitionId)
-                            + ", timeouts=" + std::to_string(timeoutCount)
-                            + ", logicalWaitMs=" + std::to_string(bufferWait.count())
-                            + ", lastPollError=" + error
-                            + ", armTriggerState=" + triggerDiagnosticSummary
-                            + ", activeFeatureDiagnostics=suppressed].");
-                    }
-                    logicalWaitStarted = std::chrono::steady_clock::now();
+                // A stop that began while the device was asked is not a loss.
+                if (watch->lost(now) && !_stopAcquisitionRequested.load()) {
+                    lost = true;
+                    error = internal::kDeviceLostMessage;
+                    break;
+                }
+                if (!waitingLogged && now - logicalWaitStarted >= bufferTimeout) {
+                    waitingLogged = true;
+                    log("No image arrived for 10 seconds; the acquisition keeps waiting for the device.");
                 }
                 continue;
             }
@@ -3582,32 +3002,20 @@ void HeliotisC4Device::acquisitionLoop(
 
         if (result != C4HDL_ERR_SUCCESS) {
             if (_stopAcquisitionRequested.load()) break;
-            logWarning("Acquisition buffer wait failed [arm=" + std::to_string(acquisitionId) + "]: "
-                + (error.empty() ? std::string("C4Utility acquisition failed.") : error)
-                + ". armTriggerState=" + triggerDiagnosticSummary
-                + (terminalTriggerState.empty()
-                    ? std::string(", active feature diagnostics were suppressed; post-stop state follows.")
-                    : std::string(", currentTriggerState=") + terminalTriggerState
-                        + ", stallDiagnosis=" + terminalStallDiagnosis
-                        + ", deviceState=" + terminalDeviceState + "."));
+            if (lost) {
+                std::lock_guard<std::mutex> lock(_stateMutex);
+                _deviceLost = true;
+            }
             setAcquisitionError(error.empty() ? "C4Utility acquisition failed." : error);
             break;
         }
 
+        if (watch) watch->heard(Watch::Clock::now());
         {
             std::lock_guard<std::mutex> lock(_stateMutex);
             frame.sequence = _nextFrameSequence++;
         }
         ++receivedFrameCount;
-        if (mode == AcquisitionMode::SingleFrame || receivedFrameCount <= 3 || receivedFrameCount % 100 == 0) {
-            logInfo("Received frame [arm=" + std::to_string(acquisitionId)
-                + ", sequence=" + std::to_string(frame.sequence)
-                + ", parts=" + std::to_string(frame.parts.size()) + ", count="
-                + std::to_string(receivedFrameCount)
-                + ", waitMs=" + std::to_string(bufferWait.count())
-                + ", copyMs=" + std::to_string(copyElapsed.count()) + "].");
-        }
-        const auto callbackStarted = std::chrono::steady_clock::now();
         try {
             frameCallback(std::move(frame));
         } catch (const std::exception& exception) {
@@ -3617,73 +3025,30 @@ void HeliotisC4Device::acquisitionLoop(
             setAcquisitionError("An unknown exception occurred in the Heliotis frame callback.");
             break;
         }
-        const auto callbackElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - callbackStarted);
-        if (mode == AcquisitionMode::SingleFrame || receivedFrameCount <= 3
-            || receivedFrameCount % 100 == 0 || callbackElapsed >= std::chrono::milliseconds(100)) {
-            logInfo("Frame callback completed [arm=" + std::to_string(acquisitionId)
-                + ", count=" + std::to_string(receivedFrameCount)
-                + ", elapsedMs=" + std::to_string(callbackElapsed.count()) + "].");
-        }
         if (mode == AcquisitionMode::SingleFrame) break;
     }
 
-    const bool stopRequested = _stopAcquisitionRequested.load();
     C4HDL_ERROR stopResult = C4HDL_ERR_ERROR;
     std::string sdkStopError;
     std::string triggerSelectorRestoreError;
     std::string acquisitionModeRestoreError;
-    std::string stateAfterStop;
-    const auto sdkStopStarted = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lock(_sdkMutex);
         stopResult = C4Dev_stopAcquisition(device);
         if (stopResult != C4HDL_ERR_SUCCESS) {
             sdkStopError = operationError("C4Dev_stopAcquisition", stopResult);
-            stateAfterStop = "<not queried after failed SDK stop>";
-            if (restoreTriggerSelector || restoreAcquisitionMode) {
-                logWarning("Feature restoration was skipped [arm="
-                    + std::to_string(acquisitionId)
-                    + "] because SDK stop failed; reconnect is required.");
-            }
         } else {
-            if (restoreTriggerSelector
-                && !writeAndVerifyEnumeration(
-                    device, "TriggerSelector", originalTriggerSelector, &triggerSelectorRestoreError)) {
-                logWarning("TriggerSelector restore failed [arm=" + std::to_string(acquisitionId)
-                    + "]: " + triggerSelectorRestoreError);
+            if (restoreTriggerSelector) {
+                (void)writeAndVerifyEnumeration(
+                    device, "TriggerSelector", originalTriggerSelector, &triggerSelectorRestoreError);
             }
-            if (restoreAcquisitionMode
-                && !writeAndVerifyEnumeration(
-                    device, "AcquisitionMode", originalAcquisitionMode, &acquisitionModeRestoreError)) {
-                logWarning("AcquisitionMode restore failed [arm=" + std::to_string(acquisitionId)
-                    + "]: " + acquisitionModeRestoreError);
+            if (restoreAcquisitionMode) {
+                (void)writeAndVerifyEnumeration(
+                    device, "AcquisitionMode", originalAcquisitionMode, &acquisitionModeRestoreError);
             }
-            stateAfterStop = acquisitionDeviceStateSummary(device);
         }
     }
-    const auto sdkStopElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - sdkStopStarted);
-    if (stopRequested) {
-        logInfo("Acquisition worker observed a non-blocking stop request [arm="
-            + std::to_string(acquisitionId) + "].");
-    }
-    if (stopResult == C4HDL_ERR_SUCCESS) {
-        logInfo("Acquisition worker completed C4Dev_stopAcquisition [arm="
-            + std::to_string(acquisitionId)
-            + ", threadId=" + workerThreadId
-            + ", sameThreadAsSdkStart=true"
-            + ", elapsedMs=" + std::to_string(sdkStopElapsed.count())
-            + ", restoredTriggerSelector="
-            + (!restoreTriggerSelector
-                ? "not-needed"
-                : (triggerSelectorRestoreError.empty() ? "true" : "false"))
-            + ", restoredAcquisitionMode="
-            + (!restoreAcquisitionMode
-                ? "not-needed"
-                : (acquisitionModeRestoreError.empty() ? "true" : "false"))
-            + ", state=" + stateAfterStop + "].");
-    } else {
+    if (stopResult != C4HDL_ERR_SUCCESS) {
         const std::string endError = "Acquisition stop failed [arm=" + std::to_string(acquisitionId)
             + "]: " + sdkStopError + ". Disconnect and reconnect before re-arming.";
         {
@@ -3691,15 +3056,9 @@ void HeliotisC4Device::acquisitionLoop(
             _requiresReconnect = true;
             _acquisitionEndError = endError;
         }
-        setAcquisitionError(endError);
-        logWarning("Acquisition worker C4Dev_stopAcquisition failed [arm="
-            + std::to_string(acquisitionId)
-            + ", threadId=" + workerThreadId
-            + ", sameThreadAsSdkStart=true, elapsedMs="
-            + std::to_string(sdkStopElapsed.count()) + "]: " + sdkStopError);
-    }
-    if (stopResult == C4HDL_ERR_SUCCESS
-        && (!triggerSelectorRestoreError.empty() || !acquisitionModeRestoreError.empty())) {
+        // Ending the acquisition of a lost device fails as a matter of course; its loss stays the reason.
+        if (!lost) setAcquisitionError(endError);
+    } else if (!triggerSelectorRestoreError.empty() || !acquisitionModeRestoreError.empty()) {
         std::string restorationError;
         if (!triggerSelectorRestoreError.empty()) {
             restorationError = "TriggerSelector restore failed: " + triggerSelectorRestoreError;
@@ -3715,24 +3074,17 @@ void HeliotisC4Device::acquisitionLoop(
             _acquisitionEndError = endError;
         }
         const std::string existingError = lastAcquisitionError();
-        setAcquisitionError((existingError.empty() ? std::string() : existingError + "; ") + endError);
+        if (!lost) setAcquisitionError((existingError.empty() ? std::string() : existingError + "; ") + endError);
     }
-    logInfo("Acquisition worker finished [arm=" + std::to_string(acquisitionId)
-        + ", threadId=" + workerThreadId
-        + "]: frames=" + std::to_string(receivedFrameCount)
-        + ", stopRequested=" + (stopRequested ? "true" : "false")
-        + ", triggerState=" + triggerDiagnosticSummary + ".");
     finishAcquisition();
 }
 
 void HeliotisC4Device::finishAcquisition()
 {
     bool wasAcquiring = false;
-    std::uint64_t acquisitionId = 0;
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
         wasAcquiring = _acquiring;
-        acquisitionId = _activeAcquisitionId;
         _acquiring = false;
         _acquisitionWorkerInstalling = false;
         _softwareTriggeredAcquisition = false;
@@ -3747,9 +3099,6 @@ void HeliotisC4Device::finishAcquisition()
     }
     _stopAcquisitionRequested.store(false);
     if (wasAcquiring) dispatchStatus(Status::Acquisition, false);
-    if (wasAcquiring) {
-        logInfo("Acquisition disarmed [arm=" + std::to_string(acquisitionId) + "].");
-    }
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
         if (_acquisitionWorkerThreadId == std::this_thread::get_id()) {
@@ -3758,11 +3107,15 @@ void HeliotisC4Device::finishAcquisition()
     }
 }
 
+void HeliotisC4Device::log(const std::string& message, const bool warning) const
+{
+    if (_log) _log(message, warning);
+}
+
 void HeliotisC4Device::setAcquisitionError(std::string message)
 {
     std::lock_guard<std::mutex> lock(_stateMutex);
     _lastAcquisitionError = std::move(message);
-    logWarning("Acquisition error: " + _lastAcquisitionError);
 }
 
 HeliotisC4Device::CallbackId HeliotisC4Device::registerStatusCallback(StatusCallback callback)
@@ -3797,11 +3150,11 @@ void HeliotisC4Device::dispatchStatus(const Status status, const bool active)
         try {
             callbacks[index](status, active);
         } catch (const std::exception& exception) {
-            logWarning("Status callback " + std::to_string(index)
-                + " threw an exception: " + exception.what());
+            log("Status callback " + std::to_string(index)
+                + " threw an exception: " + exception.what(), true);
         } catch (...) {
-            logWarning("Status callback " + std::to_string(index)
-                + " threw an unknown exception.");
+            log("Status callback " + std::to_string(index)
+                + " threw an unknown exception.", true);
         }
     }
 }

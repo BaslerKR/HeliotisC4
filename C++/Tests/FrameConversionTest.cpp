@@ -247,6 +247,14 @@ int main()
         full.scan3dGeometry = heliotis::Scan3dGeometry{"RectifiedC", "um", 2.0, 3.0, 0.5, 100.0, 200.0, -10.0};
         const auto converted = convert(full);
         const RangeFrame* convertedRange = rangeOf(converted);
+        GraphicsFrameBuilder builder;
+        const auto named = heliotis::convertFrame(full, builder, {"Heliotis", "H8", "SN-1234"});
+        if (!check(named.frame && named.frame.value().ranges().size() == 1U, "the named frame must publish")) return 1;
+        const GraphicsCamera& camera = named.frame.value().ranges().front().descriptor.capture.camera;
+        if (!check(camera.vendor == "Heliotis" && camera.model == "H8" && camera.serialNumber == "SN-1234",
+                   "the capture information must name the camera")) {
+            return 1;
+        }
         const GraphicsFrame& convertedFrame = converted.frame.value();
         const auto* chunkId = convertedFrame.ranges().front().descriptor.capture.attributes.find("ChunkFrameID");
         const auto* chunkTime =
@@ -374,6 +382,11 @@ int main()
                    && std::fabs(shortRangeFrame->zValues.at(2) - 3.5F) < 0.0001F
                    && shortRangeFrame->zValues.at(3) == 0.0F,
                "A short typed range must publish at its declared size with a zero-filled tail.")
+        // Every delivered sample is finite, so only the missing point can ask for the mask.
+        || !check(shortRangeFrame->validMask.size() == 4U && shortRangeFrame->validMask.at(2) == 1U
+                      && shortRangeFrame->validMask.at(3) == 0U
+                      && shortRangeFrame->intensityValidMask.empty(),
+                  "A missing range point must be invalid, and only the short channel needs a mask.")
         || !check(shortResult.anomalies.count == 1U && shortResult.anomalies.overflow == 0U
                       && shortResult.anomalies.entries[0].reason == Reason::TruncatedData
                       && shortResult.anomalies.entries[0].affectedPart == 0U
@@ -405,7 +418,12 @@ int main()
                       && retainedRange->confidenceRaw.at(2) == 3U
                       && retainedRange->confidenceRaw.at(3) == 0U
                       && retainedRange->confidence.at(3) == 0.0F,
-                  "A short auxiliary channel must publish zero-filled with every other part.")) {
+                  "A short auxiliary channel must publish zero-filled with every other part.")
+        || !check(retainedRange->confidenceValidMask.size() == 4U
+                      && retainedRange->confidenceValidMask.at(2) == 1U
+                      && retainedRange->confidenceValidMask.at(3) == 0U
+                      && retainedRange->validMask.empty(),
+                  "A missing confidence point must be invalid and leave the complete range unmasked.")) {
         return 1;
     }
 
@@ -475,7 +493,27 @@ int main()
                        && shortConvertedRange->rangeRaw.at(2) == 0U
                        && shortConvertedRange->rangeRaw.at(3) == 0U
                        && shortConverted.frame.value().images().size() == 1U,
-                   "A short integer range must zero-fill its converted and raw channels.")) {
+                   "A short integer range must zero-fill its converted and raw channels.")
+            || !check(shortConvertedRange->validMask.size() == 4U
+                          && shortConvertedRange->validMask.at(0) == 1U
+                          && shortConvertedRange->validMask.at(1) == 1U
+                          && shortConvertedRange->validMask.at(2) == 0U
+                          && shortConvertedRange->validMask.at(3) == 0U,
+                      "The missing tail of an integer range must be invalid.")) {
+            return 1;
+        }
+    }
+
+    {
+        auto shortIntensityInput = base;
+        std::get<std::vector<std::uint16_t>>(shortIntensityInput.parts.at(1).samples).resize(1);
+        const auto shortIntensity = convert(shortIntensityInput);
+        const RangeFrame* shortIntensityRange = rangeOf(shortIntensity);
+        if (!check(shortIntensityRange != nullptr && shortIntensityRange->intensityValidMask.size() == 4U
+                       && shortIntensityRange->intensityValidMask.at(0) == 1U
+                       && shortIntensityRange->intensityValidMask.at(1) == 0U
+                       && shortIntensityRange->intensityValidMask.at(3) == 0U,
+                   "The missing tail of an intensity channel must be invalid.")) {
             return 1;
         }
     }

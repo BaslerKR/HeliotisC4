@@ -27,19 +27,21 @@ public:
      * @throws std::runtime_error When the runtime layout, process environment,
      *         C4Hdl open, or Diaphus producer identity is invalid.
      */
-    explicit HeliotisC4System(const std::string& sdkRoot);
+    explicit HeliotisC4System(const std::string& sdkRoot, LogCallback log = {});
     ~HeliotisC4System();
 
     HeliotisC4System(const HeliotisC4System&) = delete;
     HeliotisC4System& operator=(const HeliotisC4System&) = delete;
 
     [[nodiscard]] std::vector<DeviceDescriptor> discoverDevices(std::string* errorMessage = nullptr);
-    [[nodiscard]] std::unique_ptr<HeliotisC4Device> createDevice();
+    /** @param log Messages of this device; the system's callback when empty. */
+    [[nodiscard]] std::unique_ptr<HeliotisC4Device> createDevice(LogCallback log = {});
 
 private:
     friend class HeliotisC4Device;
 
     C4_HANDLER _handler = nullptr;
+    LogCallback _log;
     std::mutex _mutex;
 };
 
@@ -60,7 +62,7 @@ public:
     using FrameCallback = std::function<void(Frame&& frame)>;
     using AcquisitionMode = heliotis::AcquisitionMode;
 
-    explicit HeliotisC4Device(HeliotisC4System* system);
+    explicit HeliotisC4Device(HeliotisC4System* system, LogCallback log = {});
     ~HeliotisC4Device();
 
     HeliotisC4Device(const HeliotisC4Device&) = delete;
@@ -78,6 +80,8 @@ public:
     void close();
     [[nodiscard]] bool isOpened() const;
     [[nodiscard]] std::string connectedDeviceName() const;
+    /** Read once while opening; empty when closed. */
+    [[nodiscard]] DeviceIdentity identity() const;
     /**
      * Applies the complete H8 surface capture defaults, including components,
      * chunks, canonical RecordingStart/FrameStart routing, encoder, scan motion,
@@ -225,6 +229,15 @@ public:
      */
     [[nodiscard]] bool requiresReconnect() const;
     [[nodiscard]] std::string lastAcquisitionError() const;
+    /** True when an armed acquisition ended because the device no longer answers. */
+    [[nodiscard]] bool isDeviceLost() const;
+    /**
+     * Reads one read-only register of the device to see whether it is still connected.
+     *
+     * @return False only when the read fails. True also when the device is not
+     *         open or is busy with an acquisition, which watches the device itself.
+     */
+    [[nodiscard]] bool answers() const;
 
     CallbackId registerStatusCallback(StatusCallback callback);
     bool deregisterStatusCallback(CallbackId id);
@@ -234,7 +247,6 @@ private:
      * Deep-copies multipart data before releasing the SDK buffer.
      *
      * @param buffer Live C4Utility buffer.
-     * @param detailedDiagnostics Whether to emit sampled metadata warnings.
      * @param frame Destination deep-owned frame.
      * @param errorMessage Optional copy failure detail.
      * @return True when a valid frame with one or more copied parts was copied.
@@ -246,7 +258,6 @@ private:
      */
     [[nodiscard]] bool copyFrame(
         C4_BUFFER buffer,
-        bool detailedDiagnostics,
         Frame* frame,
         std::string* errorMessage) const;
     /**
@@ -255,8 +266,7 @@ private:
      * @param device C4Utility device handle to receive from.
      * @param mode Single-frame or continuous acquisition behavior.
      * @param softwareTriggered Whether FrameStart is controlled by software.
-     * @param triggerDiagnosticSummary Trigger selector state captured before arming.
-     * @param acquisitionId Monotonic identifier used to correlate one arm cycle.
+     * @param acquisitionId Identifier of this arm cycle.
      * @param originalTriggerSelector Selector cursor to restore after SDK shutdown.
      * @param restoreTriggerSelector Whether the arm operation changed that cursor.
      * @param originalAcquisitionMode Device mode to restore after SDK shutdown.
@@ -268,13 +278,15 @@ private:
      *       selector unchanged immediately before one bounded getBuffer wait.
      *       No feature access occurs after SDK start and before the command.
      *       A timeout terminates the arm so a stale logical request cannot block
-     *       the next acquisition.
+     *       the next acquisition. The vendor library has no call that ends that
+     *       wait, so a stop during it takes until the image or the timeout.
+     *       External and automatic triggers wait in short steps and, while no
+     *       image arrives, read a register to notice a lost device.
      */
     void acquisitionLoop(
         C4_DEVICE device,
         AcquisitionMode mode,
         bool softwareTriggered,
-        std::string triggerDiagnosticSummary,
         std::uint64_t acquisitionId,
         std::string originalTriggerSelector,
         bool restoreTriggerSelector,
@@ -289,11 +301,14 @@ private:
     void setAcquisitionError(std::string message);
     void dispatchStatus(Status status, bool active);
     void dispatchConnectionStatus(bool connected);
+    void log(const std::string& message, bool warning = false) const;
 
     HeliotisC4System* _system = nullptr;
+    LogCallback _log;
     C4_INTERFACE _interface = nullptr;
     C4_DEVICE _device = nullptr;
     std::string _connectedDeviceName;
+    DeviceIdentity _identity;
 
     mutable std::mutex _stateMutex;
     mutable std::mutex _sdkMutex;
@@ -328,6 +343,7 @@ private:
     std::thread::id _initializationThreadId;
     bool _closing = false;
     bool _requiresReconnect = false;
+    bool _deviceLost = false;
     std::string _lastAcquisitionError;
     /** Error of ending the last acquisition (SDK stop or a restore); kept apart from the capture error. */
     std::string _acquisitionEndError;

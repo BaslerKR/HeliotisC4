@@ -21,13 +21,15 @@ struct FrameConversion {
  * Fits one copied C4 frame into the builder and publishes it.
  *
  * Device data is never rejected for looking wrong: a short part keeps its
- * declared shape with a zero-filled tail, extra samples are ignored, a part
+ * declared shape with a zero-filled tail that the range masks mark invalid,
+ * extra samples are ignored, a part
  * whose shape differs from the range grid publishes as its own image, and an
  * unknown format publishes as raw Mono8 bytes. Only a frame without any
  * usable part, or a builder error, produces no frame. All add*() calls happen
  * before samples are touched, so the builder asks for memory exactly once.
  */
-[[nodiscard]] FrameConversion convertFrame(const Frame& frame, GraphicsFrameBuilder& builder);
+[[nodiscard]] FrameConversion convertFrame(const Frame& frame, GraphicsFrameBuilder& builder,
+                                           const DeviceIdentity& camera = {});
 
 /** Constant log text for one fitted deviation reason; null for Reason::None. */
 [[nodiscard]] const char* frameFitWarning(HeliotisRangeRejection::Reason reason) noexcept;
