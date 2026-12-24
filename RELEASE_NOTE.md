@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Give each frame the number of the device (`ChunkFrameID`) instead of a number counted by Playground.
+
 - Report a device that stops answering as lost, also while a Live waits for an external trigger. The vendor library has no such notice, so the device's timestamp register is read every two seconds.
 
 - Invalidate the points that are missing from a truncated part. Range, intensity and confidence of a short frame get their mask; before, the zero-filled points counted as measured heights.

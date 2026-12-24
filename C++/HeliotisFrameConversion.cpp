@@ -551,6 +551,7 @@ FrameConversion convertFrame(const Frame& frame, GraphicsFrameBuilder& builder, 
     }
 
     builder.metadata().frameId = frame.frameId;
+    builder.metadata().frameIndex = frame.nativeFrameId;
 
     std::vector<GraphicsFrameBuilder::Image> images;
     images.reserve(imagePlans.size());

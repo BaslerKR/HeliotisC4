@@ -265,6 +265,7 @@ int main()
                        && convertedFrame.ranges().front().descriptor.displayName == "Range"
                        && convertedFrame.ranges().front().descriptor.groupId == "0:0"
                        && convertedFrame.metadata().frameId == "h8-9"
+                       && convertedFrame.metadata().frameIndex == std::uint64_t{42}
                        && convertedFrame.metadata().cohortId.empty()
                        && convertedRange->width == 2 && convertedRange->height == 2
                        && convertedRange->lengthUnit == GraphicsLengthUnit::Micrometer
