@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Mark a height map as a pixel grid unless its output is rectified. It also carried X/Y scales that are not a number, which a `GraphicsFrame` refuses.
+
 - Port the plugin to the Playground Plugin SDK v1. The device panel now uses the standard presentation, captured frames carry their device frame number and timestamp, and the package declares its C4Utility subtitle and runtime location.
 
 - Implement `IDeviceParameterQuery/1.0` with exact live-connection, case-sensitive scope and optional exact name filtering, stable bounded pages, lightweight ordered inventory exact-target keys that invalidate on exact-target, selector, order or reconnect changes (descriptor-only changes advance only the leaf revision) without a second descriptor inventory, exact-end continuation refusal, and fail-closed `BackendFailure` when the nonzero revision is exhausted without wrapping or reuse.
