@@ -398,26 +398,20 @@ struct PlannedRange {
     range.rangeBits = graphicsBitDepth(rangePart);
     range.zScale = 1.0;
     range.zOffset = 0.0;
-    range.xScale = (std::numeric_limits<double>::quiet_NaN)();
-    range.yScale = (std::numeric_limits<double>::quiet_NaN)();
-    range.xOffset = (std::numeric_limits<double>::quiet_NaN)();
-    range.yOffset = (std::numeric_limits<double>::quiet_NaN)();
+    // Without calibrated X/Y the grid keeps its pixels; do not invent a pitch.
+    range.xyCoordinateMode = RangeFrameXYCoordinateMode::PixelGrid;
     if (hasCalibratedZ) {
         const heliotis::Scan3dGeometry& geometry = *frame.scan3dGeometry;
         range.lengthUnit = *distanceUnit(geometry.distanceUnit);
         range.zScale = geometry.zScale;
         range.zOffset = geometry.zOffset;
         if (isRectifiedOutput(geometry.outputMode)) {
+            range.xyCoordinateMode = RangeFrameXYCoordinateMode::UniformPhysical;
             range.xScale = geometry.xScale;
             range.yScale = geometry.yScale;
             range.xOffset = geometry.xOffset;
             range.yOffset = geometry.yOffset;
-        } else {
-            // CalibratedC has physical Z and pixel X/Y; do not invent a pitch.
-            range.xyCoordinateMode = RangeFrameXYCoordinateMode::PixelGrid;
         }
-    } else if (!rangeFit.oneRow) {
-        range.xyCoordinateMode = RangeFrameXYCoordinateMode::PixelGrid;
     }
     range.sensorType = rawPartPreview
         ? "Heliotis H8 (raw part preview)"

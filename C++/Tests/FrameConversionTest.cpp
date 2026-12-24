@@ -178,8 +178,7 @@ int main()
     if (!check(calibratedRange != nullptr
                    && calibratedRange->rangeField.domain == MeasurementValueDomain::Calibrated
                    && calibratedRange->xyCoordinateMode == RangeFrameXYCoordinateMode::PixelGrid
-                   && !std::isfinite(calibratedRange->xScale)
-                   && !std::isfinite(calibratedRange->yScale)
+                   && !calibratedRange->hasPhysicalXY()
                    && !std::isfinite(calibratedRange->physicalXAt(0, 0, GraphicsLengthUnit::Millimeter)),
                "CalibratedC must keep pixel-grid X/Y without a stored pitch.")) {
         return 1;
@@ -190,7 +189,6 @@ int main()
     const RangeFrame* rawRange = rangeOf(rawScene);
     if (!check(rawRange != nullptr && rawRange->rangeField.domain == MeasurementValueDomain::Native
                    && rawRange->xyCoordinateMode == RangeFrameXYCoordinateMode::PixelGrid
-                   && !std::isfinite(rawRange->xScale) && !std::isfinite(rawRange->yScale)
                    && rawRange->canDeriveSurface() && !rawRange->canDerivePointCloud()
                    && rawRange->sensorType == "Heliotis H8 (raw range)",
                "Range data without Scan3d geometry must stay a native pixel-grid height map.")) {
@@ -204,7 +202,6 @@ int main()
     if (!check(invalidRange != nullptr
                    && invalidRange->rangeField.domain == MeasurementValueDomain::Native
                    && invalidRange->xyCoordinateMode == RangeFrameXYCoordinateMode::PixelGrid
-                   && !std::isfinite(invalidRange->xScale) && !std::isfinite(invalidRange->yScale)
                    && invalidRange->canDeriveSurface(),
                "Invalid Scan3d geometry must fall back to a pixel-grid height map.")) {
         return 1;
@@ -338,8 +335,6 @@ int main()
                        && converted.frame.value().ranges().size() == 1U
                        && converted.frame.value().images().size() == 1U
                        && convertedRange->xyCoordinateMode == RangeFrameXYCoordinateMode::PixelGrid
-                       && !std::isfinite(convertedRange->xScale)
-                       && !std::isfinite(convertedRange->yScale)
                        && convertedRange->rangeRaw.size() == 4U
                        && convertedRange->intensityRaw.size() == 4U
                        && convertedRange->confidenceRaw.size() == 4U
