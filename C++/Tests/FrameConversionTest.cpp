@@ -86,8 +86,8 @@ int main()
                       && published.images().front().payload.stride == 4
                       && published.images().front().payload.pixels.size() == mono16Bytes.size()
                       && published.images().front().payload.declaredMonoSourceBits == 0
-                      && published.images().front().payload.bitAlignment
-                          == GraphicsImageBitAlignment::Packed
+                      && published.images().front().payload.packing
+                          == GraphicsImagePacking::Packed
                       && published.images().front().payload.frameSequence == 7U
                       && std::memcmp(published.images().front().payload.data(), mono16Bytes.data(),
                                      mono16Bytes.size())
@@ -99,10 +99,8 @@ int main()
     frame.parts.at(1).bitsPerSample = 12;
     const auto twelveBit = convert(frame);
     if (!check(twelveBit.frame && twelveBit.frame.value().images().size() == 1U
-                   && twelveBit.frame.value().images().front().payload.declaredMonoSourceBits == 12U
-                   && twelveBit.frame.value().images().front().payload.bitAlignment
-                       == GraphicsImageBitAlignment::LeastSignificant,
-               "A 12-bit intensity part must declare LSB-aligned Mono16 samples.")) {
+                   && twelveBit.frame.value().images().front().payload.declaredMonoSourceBits == 12U,
+               "A 12-bit intensity part must declare its bits in Mono16 samples.")) {
         return 1;
     }
 

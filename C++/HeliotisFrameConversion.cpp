@@ -234,7 +234,6 @@ struct ImagePlan {
     std::size_t partIndex = 0;
     GraphicsImageSource source;
     int sourceFormat = 0;
-    bool leastSignificant = false;
 };
 
 [[nodiscard]] std::optional<ImagePlan> planPartImage(const FramePart& part, const std::size_t partIndex,
@@ -272,7 +271,6 @@ struct ImagePlan {
                                      : GraphicsImageConversion::Copy;
         source.significantBits = eightBit || bits >= 16 ? std::uint8_t{0} : bits;
         plan.sourceFormat = monoPfnc(eightBit ? std::uint8_t{8} : bits);
-        plan.leastSignificant = source.significantBits != 0;
     } else {
         const std::size_t size = elementSize(part);
         if (static_cast<std::size_t>(fit->width) > kIntMax / size) {
@@ -569,7 +567,6 @@ FrameConversion convertFrame(const Frame& frame, GraphicsFrameBuilder& builder, 
         image->sourceFormat = plan.sourceFormat;
         image->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(image->pixelFormat);
         image->frameSequence = frame.sequence;
-        if (plan.leastSignificant) image->bitAlignment = GraphicsImageBitAlignment::LeastSignificant;
         stampCapture(image, frame, camera);
         images.push_back(image);
     }
