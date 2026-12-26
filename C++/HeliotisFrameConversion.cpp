@@ -217,16 +217,13 @@ void writeRawSamples(const FramePart& part, const Fit& fit, std::uint16_t* desti
             && std::isfinite(geometry.xOffset) && std::isfinite(geometry.yOffset));
 }
 
-/** PFNC Mono code describing the sensor bit depth. */
-[[nodiscard]] int monoPfnc(const std::uint8_t bits) noexcept
+/** Keep the former narrow metadata field only when the vendor code fits it. */
+[[nodiscard]] int legacySourceFormat(const FramePart& part) noexcept
 {
-    switch (bits) {
-    case 8: return 0x01080001;
-    case 10: return 0x01100003;
-    case 12: return 0x01100005;
-    case 14: return 0x01100025;
-    default: return 0x01100007;
-    }
+    const auto code = part.reportedPixelFormatCode;
+    if (!code || *code < (std::numeric_limits<int>::min)()
+        || *code > (std::numeric_limits<int>::max)()) return 0;
+    return static_cast<int>(*code);
 }
 
 /** One image part planned for the builder; the builder copies and zero-fills. */
@@ -270,7 +267,7 @@ struct ImagePlan {
         source.conversion = eightBit ? GraphicsImageConversion::NarrowMono16To8
                                      : GraphicsImageConversion::Copy;
         source.significantBits = eightBit || bits >= 16 ? std::uint8_t{0} : bits;
-        plan.sourceFormat = monoPfnc(eightBit ? std::uint8_t{8} : bits);
+        plan.sourceFormat = legacySourceFormat(part);
     } else {
         const std::size_t size = elementSize(part);
         if (static_cast<std::size_t>(fit->width) > kIntMax / size) {
@@ -287,7 +284,7 @@ struct ImagePlan {
         source.stride = rowBytes;
         source.format = GraphicsImagePixelFormat::Mono8;
         source.conversion = GraphicsImageConversion::Copy;
-        plan.sourceFormat = monoPfnc(8);
+        plan.sourceFormat = legacySourceFormat(part);
         if (size != sizeof(std::uint8_t)) {
             // Floating samples have no integer image format: bytes publish as raw Mono8.
             anomalies.note(Reason::UnsupportedFormat, partIndex, fit->width, fit->height,
@@ -466,6 +463,91 @@ void stampCapture(Resource& resource, const Frame& frame, const heliotis::Device
     }
 }
 
+/** Retain exactly the bytes delivered by the typed C4Hdl getter, not transport bytes.
+ * The original vendor identity is not a claim that the array is encoded in PFNC.
+ */
+[[nodiscard]] std::optional<std::string> retainC4Source(
+    GraphicsFrameBuilder& builder, const Frame& frame, const std::size_t partIndex,
+    const heliotis::DeviceIdentity& camera)
+{
+    const FramePart& part = frame.parts[partIndex];
+    if (part.sampleCount() == 0U) return std::nullopt;
+
+    GraphicsSampleComponentLayout layout;
+    if (part.reportedPixelFormatCode) {
+        // The C API reports a signed 64-bit value. Retain its full bit pattern.
+        // With no report the optional format stays absent, including when a
+        // vendor label happened to resemble a standard PFNC name.
+        layout.format = GraphicsFormatIdentity{GraphicsFormatAuthority::Vendor,
+            static_cast<std::uint64_t>(*part.reportedPixelFormatCode),
+            std::nullopt, "Heliotis.C4Hdl"};
+    }
+    layout.reportedFormatName = part.pixelFormat;
+
+    GraphicsSamplePartLayout sample;
+    sample.reportedFormatName = part.pixelFormat;
+    const std::uint16_t one = 1U;
+    const auto nativeOrder = *reinterpret_cast<const std::uint8_t*>(&one) == 1U
+        ? GraphicsSampleByteOrder::LittleEndian : GraphicsSampleByteOrder::BigEndian;
+    const bool rawBytes = std::holds_alternative<std::vector<std::uint8_t>>(part.samples);
+    // A C4Hdl typed getter gives a host array. Do not infer transport packing,
+    // row padding, a PFNC layout or a physical row stride from its length.
+    sample.kind = rawBytes ? GraphicsSampleStorageKind::Opaque
+                           : GraphicsSampleStorageKind::Array;
+    if (!rawBytes) {
+        sample.extent = GraphicsSampleExtent{part.sampleCount(), std::nullopt};
+        sample.byteOrder = nativeOrder;
+        layout.extent = sample.extent;
+    }
+    if (!part.reportedDimensions.empty() && part.reportedDimensions[0] > 0)
+        sample.source.reportedWidth = static_cast<std::uint64_t>(part.reportedDimensions[0]);
+    if (part.reportedDimensions.size() > 1U && part.reportedDimensions[1] > 0)
+        sample.source.reportedHeight = static_cast<std::uint64_t>(part.reportedDimensions[1]);
+    layout.parts.push_back(std::move(sample));
+
+    GraphicsSamplePartSource delivered;
+    delivered.data = std::visit([](const auto& payload) -> const void* { return payload.data(); },
+                                part.samples);
+    delivered.bytes = static_cast<std::size_t>(part.sampleBytes());
+    const std::string id = resourceId("source", partIndex);
+    auto source = builder.addSourceComponent(id, layout, &delivered, 1U,
+                                             imageName(part) + " (C4Hdl source)", kResourceGroup);
+    stampCapture(source, frame, camera);
+    auto& attributes = source.capture().attributes;
+    if (part.reportedPartIndex) attributes.setInteger("C4Hdl.PartIndex", *part.reportedPartIndex);
+    if (part.reportedGetter == heliotis::FramePartGetter::Uint16)
+        attributes.setText("C4Hdl.Getter", "C4Buf_getDataPartUint16");
+    else if (part.reportedGetter == heliotis::FramePartGetter::Float64)
+        attributes.setText("C4Hdl.Getter", "C4Buf_getDataPartFloat");
+    attributes.setText("C4Hdl.HostSampleStorage", rawBytes ? "ByteSpan" :
+        (holdsRawSamples(part) ? "UInt16" : "Float64"));
+    if (std::isfinite(part.sampleScale))
+        attributes.setReal("C4Hdl.EffectiveSampleScale", part.sampleScale);
+    if (!part.name.empty()) attributes.setText("ChunkPartType", part.name);
+    if (!part.reportedDimensions.empty()) {
+        std::string dimensions;
+        for (const auto dimension : part.reportedDimensions) {
+            if (!dimensions.empty()) dimensions += ',';
+            dimensions += std::to_string(dimension);
+        }
+        attributes.setText("C4Hdl.ReportedDimensions", dimensions);
+    }
+    return id;
+}
+
+void referenceC4Source(GraphicsResourceDescriptor& descriptor,
+                       const std::optional<std::string>& sourceId)
+{
+    if (!sourceId) return;
+    const auto found = std::find_if(descriptor.derivedFromSources.begin(),
+                                   descriptor.derivedFromSources.end(),
+                                   [&](const GraphicsSourceReference& reference) {
+                                       return reference.sourceComponentId == *sourceId;
+                                   });
+    if (found == descriptor.derivedFromSources.end())
+        descriptor.derivedFromSources.push_back({*sourceId, 0U});
+}
+
 } // namespace
 
 namespace heliotis {
@@ -551,6 +633,11 @@ FrameConversion convertFrame(const Frame& frame, GraphicsFrameBuilder& builder, 
     builder.metadata().frameId = frame.frameId;
     builder.metadata().frameIndex = frame.nativeFrameId;
 
+    std::vector<std::optional<std::string>> sourceIds;
+    sourceIds.reserve(frame.parts.size());
+    for (std::size_t i = 0; i < frame.parts.size(); ++i)
+        sourceIds.push_back(retainC4Source(builder, frame, i, camera));
+
     std::vector<GraphicsFrameBuilder::Image> images;
     images.reserve(imagePlans.size());
     std::size_t imageOrdinal = 0;
@@ -568,6 +655,7 @@ FrameConversion convertFrame(const Frame& frame, GraphicsFrameBuilder& builder, 
         image->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(image->pixelFormat);
         image->frameSequence = frame.sequence;
         stampCapture(image, frame, camera);
+        referenceC4Source(image.descriptor(), sourceIds[plan.partIndex]);
         images.push_back(image);
     }
 
@@ -578,6 +666,13 @@ FrameConversion convertFrame(const Frame& frame, GraphicsFrameBuilder& builder, 
         RangeFrame& fields = *range;
         fields = rangePlan->fields;
         stampCapture(range, frame, camera);
+        referenceC4Source(range.descriptor(), sourceIds[rangePlan->partIndex]);
+        if (rangePlan->intensityPart != nullptr)
+            referenceC4Source(range.descriptor(),
+                sourceIds[static_cast<std::size_t>(rangePlan->intensityPart - frame.parts.data())]);
+        if (rangePlan->confidencePart != nullptr)
+            referenceC4Source(range.descriptor(),
+                sourceIds[static_cast<std::size_t>(rangePlan->confidencePart - frame.parts.data())]);
         rangeResource = range;
     }
 

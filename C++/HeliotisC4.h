@@ -76,6 +76,8 @@ enum class FramePartKind {
     Confidence
 };
 
+enum class FramePartGetter { Unknown, Uint16, Float64 };
+
 /**
  * One copied buffer part.
  *
@@ -84,7 +86,8 @@ enum class FramePartKind {
  * consumer fits it to the declared shape (zero-filling a short tail and, for
  * channel data, marking it invalid). The
  * `std::uint8_t` alternative carries bytes whose length is not a whole number of
- * samples, or whose format is unknown; the consumer publishes them as raw Mono8.
+ * samples, or whose format is unknown; a derived raw preview may represent
+ * those bytes as Mono8.
  */
 struct FramePart {
     FramePartKind kind = FramePartKind::Unknown;
@@ -95,6 +98,14 @@ struct FramePart {
     std::uint8_t bitsPerSample = 0;
     std::variant<std::vector<std::uint16_t>, std::vector<double>, std::vector<std::uint8_t>> samples;
     double sampleScale = 1.0;
+    // Facts reported by C4Hdl before fitting the part. No PFNC namespace is
+    // implied by the numeric value or the vendor's format name.
+    std::optional<std::int64_t> reportedPixelFormatCode;
+    std::optional<std::int64_t> reportedPartIndex;
+    std::vector<std::int64_t> reportedDimensions;
+    // The C4Hdl getter's host representation, including raw remainder bytes.
+    // This does not assert the physical transport/storage encoding.
+    FramePartGetter reportedGetter = FramePartGetter::Unknown;
 
     /** Samples (or raw bytes) the part carries, independent of its declared shape. */
     [[nodiscard]] std::size_t sampleCount() const noexcept

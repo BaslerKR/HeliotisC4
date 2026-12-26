@@ -2753,6 +2753,11 @@ bool HeliotisC4Device::copyFrame(
         part.height = shape.height;
         part.bitsPerSample = whole.remainderBytes != 0U ? std::uint8_t{8} : sourceBitsPerSample(pixelFormatName);
         part.sampleScale = fixedPointScale;
+        if (pixelFormatResult == C4HDL_ERR_SUCCESS) part.reportedPixelFormatCode = pixelFormat;
+        part.reportedPartIndex = partIndex;
+        if (dimensionsRead) part.reportedDimensions = std::move(dimensions);
+        part.reportedGetter = sampleStorage == SampleStorage::Float64
+            ? FramePartGetter::Float64 : FramePartGetter::Uint16;
         copied.parts.push_back(std::move(part));
     }
 

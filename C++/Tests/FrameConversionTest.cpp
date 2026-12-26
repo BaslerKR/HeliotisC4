@@ -96,6 +96,88 @@ int main()
         return 1;
     }
 
+    // The C4Hdl typed getter exposes host samples, not confirmed original
+    // transport packing. A numeric value resembling PFNC is still a vendor
+    // report; a missing report is distinct from a reported zero.
+    {
+        auto reported = frame;
+        auto& height = reported.parts[0];
+        height.reportedPixelFormatCode = 0;
+        height.reportedPartIndex = 2;
+        height.reportedDimensions = {2, 2};
+        height.reportedGetter = heliotis::FramePartGetter::Float64;
+        auto& intensity = reported.parts[1];
+        intensity.pixelFormat = "Mono12";
+        intensity.bitsPerSample = 12;
+        intensity.reportedPixelFormatCode = 0x01100005;
+        intensity.reportedPartIndex = 4;
+        intensity.reportedDimensions = {2, 2};
+        intensity.reportedGetter = heliotis::FramePartGetter::Uint16;
+        reported.parts.push_back({heliotis::FramePartKind::Confidence, "Confidence", "", 2, 2, 64,
+                                  std::vector<double>{0.25, 0.5, 0.75, 1.0}});
+        reported.parts.back().reportedGetter = heliotis::FramePartGetter::Float64;
+        reported.parts.back().reportedPartIndex = 5;
+        reported.parts.back().reportedDimensions = {2, 2};
+        reported.parts.push_back({heliotis::FramePartKind::Unknown, "Vendor Extra", "Vendor Extra", 3, 1, 8,
+                                  std::vector<std::uint8_t>{0x10, 0x20, 0x30}});
+        constexpr std::uint64_t wideCode = 0x100000001ULL;
+        reported.parts.back().reportedPixelFormatCode = static_cast<std::int64_t>(wideCode);
+        reported.parts.back().reportedPartIndex = 6;
+        reported.parts.back().reportedDimensions = {3, 1};
+        reported.parts.back().reportedGetter = heliotis::FramePartGetter::Uint16;
+        const auto converted = convert(reported);
+        if (!check(static_cast<bool>(converted.frame), "Source-bearing C4 frame must publish.")) return 1;
+        const auto& result = converted.frame.value();
+        const auto sources = result.sourceComponents();
+        if (!check(sources.size() == 4 && result.ranges().size() == 1 && result.images().size() == 2,
+                   "Retain four delivered source parts alongside existing interpreted resources.")) return 1;
+
+        for (std::size_t i = 0; i < reported.parts.size(); ++i) {
+            const auto& part = reported.parts[i];
+            const auto& source = sources[i];
+            const auto& layout = source.payload.layout;
+            const auto& sample = layout.parts.at(0);
+            const auto& bytes = source.payload.partBytes.at(0);
+            const auto* expected = std::visit([](const auto& data) -> const void* { return data.data(); },
+                                               part.samples);
+            const auto* ordinal = source.descriptor.capture.attributes.find("C4Hdl.PartIndex");
+            const auto* dimensions = source.descriptor.capture.attributes.find("C4Hdl.ReportedDimensions");
+            if (!check(layout.format.has_value() == part.reportedPixelFormatCode.has_value()
+                           && !layout.standardLayoutFormat && !sample.standardLayoutFormat
+                           && layout.reportedFormatName == part.pixelFormat
+                           && !sample.raster && !sample.source.partId
+                           && sample.source.reportedWidth == static_cast<std::uint64_t>(part.reportedDimensions[0])
+                           && sample.source.reportedHeight == static_cast<std::uint64_t>(part.reportedDimensions[1])
+                           && bytes.size() == part.sampleBytes()
+                           && std::memcmp(bytes.data(), expected, bytes.size()) == 0
+                           && ordinal && ordinal->integer == *part.reportedPartIndex
+                           && dimensions && dimensions->text == (i == 3 ? "3,1" : "2,2"),
+                       "Retain exact C4Hdl getter bytes and report, without inferred transport layout.")) return 1;
+            if (layout.format
+                && !check(layout.format->authority == GraphicsFormatAuthority::Vendor
+                              && layout.format->vendorAuthority == "Heliotis.C4Hdl"
+                              && layout.format->code == static_cast<std::uint64_t>(*part.reportedPixelFormatCode)
+                              && !layout.format->namespaceCode,
+                          "Retain vendor identity without labelling it PFNC.")) return 1;
+        }
+        const auto& interpreted = result.ranges().front();
+        const auto& image = result.images().front();
+        if (!check(sources[0].payload.layout.format->code == 0
+                       && !sources[2].payload.layout.format
+                       && sources[3].payload.layout.format->code == wideCode
+                       && interpreted.descriptor.sampleAliases.empty()
+                       && interpreted.descriptor.derivedFromSources.size() == 3
+                       && image.descriptor.sampleAliases.empty()
+                       && image.descriptor.derivedFromSources.size() == 1
+                       && image.descriptor.derivedFromSources.front().sourceComponentId == sources[1].descriptor.id
+                       && image.payload.sourceFormat == 0x01100005
+                       && image.payload.declaredMonoSourceBits == 12U
+                       && result.images()[1].payload.sourceFormat == 0
+                       && interpreted.payload.zValues.at(3) == 4.5F
+                       && interpreted.payload.intensity.at(1) == 10.0F,
+                   "Vendor identity and derived storage remain distinct, calibrated values remain unchanged.")) return 1;
+    }
+
     frame.parts.at(1).bitsPerSample = 12;
     const auto twelveBit = convert(frame);
     if (!check(twelveBit.frame && twelveBit.frame.value().images().size() == 1U

@@ -103,6 +103,7 @@ struct Recorder {
     std::condition_variable changed;
     int frames = 0;
     std::size_t lastParts = 0;
+    bool sourceFacts = false;
 
     void onFrame(heliotis::Frame&& frame)
     {
@@ -110,6 +111,17 @@ struct Recorder {
             std::lock_guard<std::mutex> lock(mutex);
             ++frames;
             lastParts = frame.parts.size();
+            sourceFacts = false;
+            if (lastParts == 1U) {
+                const auto& part = frame.parts.front();
+                const auto* words = std::get_if<std::vector<std::uint16_t>>(&part.samples);
+                sourceFacts = part.reportedPixelFormatCode == 0x01100007
+                    && part.reportedPartIndex == 0
+                    && part.pixelFormat == "Mono16"
+                    && part.reportedDimensions == std::vector<std::int64_t>{2, 2}
+                    && part.reportedGetter == heliotis::FramePartGetter::Uint16
+                    && words && *words == std::vector<std::uint16_t>{1U, 2U, 3U, 4U};
+            }
         }
         changed.notify_all();
     }
@@ -118,6 +130,12 @@ struct Recorder {
     {
         std::unique_lock<std::mutex> lock(mutex);
         return changed.wait_for(lock, std::chrono::seconds(10), [this, target] { return frames >= target; });
+    }
+
+    bool sourceFactsPreserved()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return sourceFacts;
     }
 
     int frameCount()
@@ -635,6 +653,9 @@ int main()
     if (!check(runSingle(), "single (a) must start") || !check(recorder.waitFrames(1), "single (a) must deliver")) {
         return 1;
     }
+    if (!check(recorder.sourceFactsPreserved(),
+               "A normal typed C4Hdl delivery must retain its reported code, ordinal, dimensions and getter bytes"))
+        return 1;
     {
         std::string endError = "unset";
         const bool stopped = device->stopAcquisition(&endError);
