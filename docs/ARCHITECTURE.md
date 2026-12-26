@@ -127,7 +127,7 @@ The log carries only what the user needs: SDK-reported runtime versions and prod
 
 ## Validation Gates
 
-Automated gates cover SDK layout, runtime open, frame invariants, optional Qt behavior, and optional adapter contracts. They do not establish device acceptance.
+Automated gates cover SDK layout, frame and part invariants, acquisition policy, connection watch, panel access and floating-point feature formatting. SDK-enabled builds add runtime-open and acquisition-end checks; plugin builds with the source SDK also add the frame-conversion test. The current source SDK and these tests do not require Qt. They do not establish physical-device acceptance.
 
 Physical validation must first capture an open-only snapshot and prove whether the selected device preset already supplies Range and `ChunkPartType`. It must then cover discovery identity changes, safe open/close without connection-time motion, explicit Init profile writes and final readback with clearance, writable feature changes, all-Off free-run repeated Single and Live stop/restart, canonical Software/Stage Single and Live triggering after Init, external-trigger waits, Single cancellation without a trigger, enabled AcquisitionStart preservation and device-trigger behavior, RecordingStart gate diagnostics, `RectifiedC` and `CalibratedC` chunk values, acquisition-mode restoration, retained frame lifetime, installed and fallback runtime provenance, delayed runtime dependencies, and sustained throughput.
 
