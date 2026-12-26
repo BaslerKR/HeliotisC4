@@ -8,7 +8,7 @@ HeliotisC4 is a C++17 device-runtime module for Heliotis heliInspect H8 systems 
 - `HELIOTISC4_ENABLE_SDK=ON` adds the Windows or Linux x64 C4Utility implementation.
 - `HELIOTISC4_BUILD_TESTS=ON` builds the standalone contract and SDK-layout tests.
 - The Playground device plugin (`HELIOTISC4_BUILD_PLAYGROUND_PLUGIN=ON`) is written completely against the Plugin SDK v1 (`<Playground/DevicePlugin.h>`) and built by one `playground_add_device_plugin()` call in `C++/CMakeLists.txt`. The current source SDK compiles its connection support into the plugin without requiring Qt; the plugin code and its CMake file do not depend on Qt. The standard device panel draws the declared status lines and actions; there is no plugin QML part.
-- Frame conversion lives in `C++/HeliotisFrameConversion.cpp`: it fills the SDK `GraphicsFrameBuilder` from the deep-owned core `Frame` once, with no second copy of the samples.
+- Frame conversion lives in `C++/HeliotisFrameConversion.cpp`: it retains the exact host arrays delivered by C4Hdl, including the reported vendor identity when available, and publishes the interpreted image/range resources with source provenance. That does not claim these arrays are the original physical transport encoding or imply a zero-copy vendor receive path.
 
 No proprietary SDK binary is stored in this repository.
 

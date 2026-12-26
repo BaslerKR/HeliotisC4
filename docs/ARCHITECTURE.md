@@ -121,7 +121,7 @@ The acquisition worker owns SDK start, bounded buffer waits, final SDK stop, tri
 
 ## Performance Contract
 
-The delivery-critical path already deep-copies every part because the C4 buffer is released immediately. That ownership copy is required unless the SDK provides a proven lease contract.
+The delivery-critical path already deep-copies every part because the C4 buffer is released immediately. That ownership copy is required unless the SDK provides a proven lease contract. The GE source component retains the actual host array returned by the C4Hdl typed getter; the reported vendor format code/name, if any, does not imply a PFNC namespace, row stride or physical transport representation. Missing identity stays unreported. Typed image and range resources retain derived source provenance, not an unsupported storage-alias claim. Raw-byte previews remain distinct from their retained source and Float64 range values require Float32 conversion.
 
 The log carries only what the user needs: SDK-reported runtime versions and producer, the opened device with serial number and firmware, warnings about fitted data, refused or skipped settings and restore failures, one software-trigger timeout with the acquisition, transfer, stage and trigger state, and a wait without images. There is no per-frame or per-arm trace; errors carry the raw C4 error text.
 

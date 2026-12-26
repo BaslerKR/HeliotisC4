@@ -24,8 +24,10 @@ struct FrameConversion {
  * declared shape with a zero-filled tail that the range masks mark invalid,
  * extra samples are ignored, a part
  * whose shape differs from the range grid publishes as its own image, and an
- * unknown format publishes as raw Mono8 bytes. Only a frame without any
- * usable part, or a builder error, produces no frame. All add*() calls happen
+ * unknown format can produce a derived raw Mono8 preview. The source retains
+ * the C4Hdl-returned host bytes and any reported format, not inferred transport
+ * bytes. Only a frame without any usable part, or a builder error, produces no
+ * frame. All add*() calls happen
  * before samples are touched, so the builder asks for memory exactly once.
  */
 [[nodiscard]] FrameConversion convertFrame(const Frame& frame, GraphicsFrameBuilder& builder,
