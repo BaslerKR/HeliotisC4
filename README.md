@@ -7,7 +7,7 @@ HeliotisC4 is a C++17 device-runtime module for Heliotis heliInspect H8 systems 
 - `HeliotisC4::Core` provides SDK-neutral frame and feature contracts.
 - `HELIOTISC4_ENABLE_SDK=ON` adds the Windows or Linux x64 C4Utility implementation.
 - `HELIOTISC4_BUILD_TESTS=ON` builds the standalone contract and SDK-layout tests.
-- The Playground device plugin (`HELIOTISC4_BUILD_PLAYGROUND_PLUGIN=ON`) is written completely against the Plugin SDK v1 (`<Playground/DevicePlugin.h>`) and built by one `playground_add_device_plugin()` call in `C++/CMakeLists.txt`. Plugin code and its CMake file never mention Qt; the SDK support code compiled into the plugin is the only Qt consumer. The standard device panel draws the declared status lines and actions; there is no plugin QML part.
+- The Playground device plugin (`HELIOTISC4_BUILD_PLAYGROUND_PLUGIN=ON`) is written completely against the Plugin SDK v1 (`<Playground/DevicePlugin.h>`) and built by one `playground_add_device_plugin()` call in `C++/CMakeLists.txt`. The current source SDK compiles its connection support into the plugin without requiring Qt; the plugin code and its CMake file do not depend on Qt. The standard device panel draws the declared status lines and actions; there is no plugin QML part.
 - Frame conversion lives in `C++/HeliotisFrameConversion.cpp`: it fills the SDK `GraphicsFrameBuilder` from the deep-owned core `Frame` once, with no second copy of the samples.
 
 No proprietary SDK binary is stored in this repository.
@@ -55,20 +55,29 @@ Each converted `GraphicsFrame` carries the capture facts of its multipart captur
 
 ## Installed consumer SDK plugin build
 
-Build the plugin project using this repository, an installed Plugin SDK v1,
-the matching Qt kit (build-time only) and the vendor SDK. No consumer source
-tree or renderer is needed. The plugin switch also enables the C4Utility
-implementation in the core.
+Build the plugin project using this repository, an extracted source Plugin SDK v1
+that provides the Qt-free package configuration, and a compatible C4Utility
+installation. The current source SDK requires CMake 3.24 or newer and a compatible
+64-bit C++17-or-newer Release toolchain; it does not require a separate Qt kit.
+No Playground source tree or renderer is needed. Follow the documentation shipped
+with the selected SDK archive, since older SDK snapshots can have different build
+prerequisites. The plugin switch also enables the C4Utility implementation in the
+core (Windows x64 or Linux x64); on Linux, package staging requires `patchelf`.
+The optional test switch builds the standalone contract, vendor runtime and
+frame-conversion tests.
 
 ```sh
-cmake -S . -B build/plugin -DCMAKE_PREFIX_PATH="<PluginSDK>;<Qt-prefix>" -DCMAKE_CONFIGURATION_TYPES=Release -DCMAKE_BUILD_TYPE=Release -DHELIOTISC4_BUILD_PLAYGROUND_PLUGIN=ON -DHELIOTISC4_BUILD_TESTS=ON
+cmake -S . -B build/plugin -DCMAKE_PREFIX_PATH="<PluginSDK>" -DCMAKE_CONFIGURATION_TYPES=Release -DCMAKE_BUILD_TYPE=Release -DHELIOTISC4_BUILD_PLAYGROUND_PLUGIN=ON -DHELIOTISC4_BUILD_TESTS=ON
 cmake --build build/plugin --config Release --parallel 4
 ctest --test-dir build/plugin -C Release --output-on-failure
 cmake --build build/plugin --config Release --target HeliotisC4PluginPackage
 ```
 
 Supply the existing vendor SDK options when it is not in the documented default
-location. The generated package is `build/plugin/packages/Release/plugins/<id>/current`
+location. The generated plugin package stages the curated C4Utility runtime,
+including C4HdlC, its GenICam libraries and the Diaphus producer, from that
+installation; these are vendor dependencies, not SDK or Qt binaries stored in
+this repository. The generated package is `build/plugin/packages/Release/plugins/<id>/current`
 on multi-configuration generators and retains the module-owned runtime layout.
 It includes the manifest, icon and SDK identity. Staging reconciles only this
 generated package. Use a fresh build directory or explicitly update
