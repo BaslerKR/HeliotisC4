@@ -577,8 +577,10 @@ C4HDL_ERROR C4Ftr_readString(const C4_FEATUREINFO feature, char* buffer, std::si
     return writeText(buffer, size, state().selectedDevice == 0 ? "SN-1234" : "");
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    const bool sourceMetadataOnly = argc == 2 && std::string(argv[1]) == "--source-metadata";
+    if (argc != 1 && !sourceMetadataOnly) return 2;
     namespace fs = std::filesystem;
     std::error_code ec;
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -630,9 +632,11 @@ int main()
         state().connected = connected;
     };
     if (!check(device->answers(), "a connected idle device answers")) return 1;
-    connect(false);
-    if (!check(!device->answers(), "an unplugged idle device does not answer")) return 1;
-    connect(true);
+    if (!sourceMetadataOnly) {
+        connect(false);
+        if (!check(!device->answers(), "an unplugged idle device does not answer")) return 1;
+        connect(true);
+    }
 
     Recorder recorder;
     const auto frameCallback = [&recorder](heliotis::Frame&& frame) { recorder.onFrame(std::move(frame)); };
@@ -664,6 +668,13 @@ int main()
                    "(a) a clean Single must stop without an end error")) {
             return 1;
         }
+    }
+
+    if (sourceMetadataOnly) {
+        device->close();
+        system.reset();
+        fs::remove_all(root, ec);
+        return 0;
     }
 
     // (b) Single delivered, SDK stop fails: kept end error, reconnect required.
